@@ -1,0 +1,27 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+QEMU ATI Rage128 XPDM
+Copyright (C) 2026 syunnPC
+
+The project-authored source code, build scripts, installation metadata, and
+the resulting qati-prefixed programs, except for the Microsoft components
+described below, are licensed under version 2 of the GNU General Public
+License only.  The complete license text is in COPYING.
+
+The ATI Rage128 register definitions in inc/qati.h are based on QEMU's
+hw/display/ati_regs.h.  That file is licensed under GNU GPL version 2 and
+attributes the underlying Linux aty128 definitions to Anthony Tong (1999)
+and Brad Douglas (2000).  This is compatible with GPL-2.0-only.
+
+Microsoft Windows and Windows Driver Kit headers, import libraries, compiler
+support code, tools, and operating-system components are external build or
+runtime dependencies.  They are not part of this source distribution.  To
+the extent that compiler-support or import-library material is incorporated
+in generated binaries, that material remains under its respective Microsoft
+license and is not relicensed by this notice.  This distribution relies on
+the operating-system and compiler-component exception in section 3 of GPL
+version 2 for those components; no Microsoft WDK utility is included in the
+distribution.
+
+QEMU itself is a separate program and is not included in this driver
+distribution.

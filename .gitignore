@@ -1,0 +1,51 @@
+# Copyright (C) 2026 syunnPC
+# SPDX-License-Identifier: GPL-2.0-only
+
+# WDK build output
+objfre_*/
+objchk_*/
+buildfre_*.log
+buildchk_*.log
+*.obj
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.lib
+*.map
+*.res
+*.wrn
+*.err
+__pycache__/
+*.py[cod]
+
+# Packaged binaries and generated catalog
+/package/*.exe
+/package/*.sys
+/package/*.dll
+/package/*.cat
+
+# Signing secrets
+/private/
+
+# Test virtual machines and measurements
+/vm/
+/results/
+*.qcow2
+*.raw
+*.nvram
+*.sock
+*.pid
+*.ppm
+*.png
+
+# Distribution archives
+*.zip
+*.7z
+
+# Editor and OS metadata
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
+*~

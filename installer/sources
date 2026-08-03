@@ -1,0 +1,20 @@
+# Copyright (C) 2026 syunnPC
+# SPDX-License-Identifier: GPL-2.0-only
+
+TARGETNAME=qatiinst
+TARGETTYPE=PROGRAM
+TARGET_DESTINATION=retail
+
+_NT_TARGET_VERSION=0x502
+MSC_WARNING_LEVEL=/W4
+MSC_OPTIMIZATION=$(MSC_OPTIMIZATION) /G1
+
+UMTYPE=console
+UMENTRY=main
+USE_MSVCRT=1
+
+UMLIBS=$(SDK_LIB_PATH)\newdev.lib \
+       $(SDK_LIB_PATH)\crypt32.lib \
+       $(SDK_LIB_PATH)\kernel32.lib
+
+SOURCES=qatiinst.c
