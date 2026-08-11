@@ -3,7 +3,7 @@ Signature="$Windows NT$"
 Provider=%Qemu%
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
-DriverVer=08/02/2026,1.0.0.9
+DriverVer=08/11/2026,1.1.0.0
 CatalogFile=qati.cat
 
 [DestinationDirs]
@@ -72,9 +72,6 @@ HKR,,InstalledDisplayDrivers,0x00010000,qatidisp
 HKR,,VgaCompatible,0x00010001,1
 HKR,,Attach.ToDesktop,0x00010001,1
 HKR,,DefaultSettings.BitsPerPel,0x00010001,32
-HKR,,DefaultSettings.XResolution,0x00010001,800
-HKR,,DefaultSettings.YResolution,0x00010001,600
-HKR,,DefaultSettings.VRefresh,0x00010001,60
 
 [Qati.Install.GeneralConfigData]
 MaximumNumberOfDevices=1

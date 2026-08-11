@@ -5,7 +5,8 @@ TARGETNAME=qatitest
 TARGETTYPE=PROGRAM
 TARGET_DESTINATION=retail
 
-_NT_TARGET_VERSION=0x502
+_NT_TARGET_VERSION=0x501
+# The WDK promotes Win64 to WS03; patch-pe-version.py restores NT 5.1.
 MSC_WARNING_LEVEL=/W4 /wd4201
 MSC_OPTIMIZATION=$(MSC_OPTIMIZATION) /G1
 
@@ -15,6 +16,8 @@ USE_MSVCRT=1
 INCLUDES=..\inc
 
 UMLIBS=$(SDK_LIB_PATH)\gdi32.lib \
+       $(SDK_LIB_PATH)\ddraw.lib \
+       $(SDK_LIB_PATH)\dxguid.lib \
        $(SDK_LIB_PATH)\user32.lib \
        $(SDK_LIB_PATH)\kernel32.lib
 

@@ -13,8 +13,9 @@
 #define QATI_VENDOR_ID                 0x1002
 #define QATI_DEVICE_ID_RAGE128_PF      0x5046
 
-#define QATI_MODE_COUNT                4
+#define QATI_MAX_MODE_COUNT            32
 #define QATI_BITS_PER_PIXEL            32
+#define QATI_EDID_BLOCK_SIZE           128
 #define QATI_CURSOR_WIDTH              64
 #define QATI_CURSOR_HEIGHT             64
 #define QATI_CURSOR_BYTES_PER_ROW      16
@@ -72,9 +73,14 @@ typedef struct _QATI_STATS {
     ULONG CursorShapes;
     ULONG CursorMoves;
     ULONG SoftwareFallbacks;
+    ULONG EdidValid;
+    ULONG ModeCount;
+    ULONG PreferredWidth;
+    ULONG PreferredHeight;
+    ULONG PreferredFrequency;
 } QATI_STATS, *PQATI_STATS;
 
-#define QATI_STATS_VERSION             1
+#define QATI_STATS_VERSION             2
 #define QATI_ESCAPE_QUERY_STATS        0x51540001UL
 
 /*
@@ -85,6 +91,7 @@ typedef struct _QATI_STATS {
 #define QATI_REG_BIOS_0_SCRATCH         0x0010
 #define QATI_REG_CRTC_GEN_CNTL          0x0050
 #define QATI_REG_CRTC_EXT_CNTL          0x0054
+#define QATI_REG_GPIO_MONID             0x0068
 #define QATI_REG_CRTC_H_TOTAL_DISP      0x0200
 #define QATI_REG_CRTC_V_TOTAL_DISP      0x0208
 #define QATI_REG_CRTC_OFFSET            0x0224
@@ -99,8 +106,12 @@ typedef struct _QATI_STATS {
 #define QATI_REG_SRC_Y_X                0x1434
 #define QATI_REG_DST_Y_X                0x1438
 #define QATI_REG_DST_HEIGHT_WIDTH       0x143c
+#define QATI_REG_DST_OFFSET             0x1404
+#define QATI_REG_DST_PITCH              0x1408
 #define QATI_REG_DP_GUI_MASTER_CNTL     0x146c
 #define QATI_REG_DP_BRUSH_FRGD_CLR      0x147c
+#define QATI_REG_SRC_OFFSET             0x15ac
+#define QATI_REG_SRC_PITCH              0x15b0
 #define QATI_REG_DP_CNTL                0x16c0
 #define QATI_REG_DEFAULT_OFFSET         0x16e0
 #define QATI_REG_DEFAULT_PITCH          0x16e4
@@ -116,6 +127,8 @@ typedef struct _QATI_STATS {
 #define QATI_DP_X_LEFT_TO_RIGHT         0x00000001
 #define QATI_DP_Y_TOP_TO_BOTTOM         0x00000002
 
+#define QATI_GMC_SRC_PITCH_OFFSET_CNTL  0x00000001
+#define QATI_GMC_DST_PITCH_OFFSET_CNTL  0x00000002
 #define QATI_GMC_DST_32BPP              0x00000600
 #define QATI_GMC_BRUSH_SOLIDCOLOR       0x000000d0
 #define QATI_GMC_SRC_DSTCOLOR           0x00003000

@@ -4,7 +4,7 @@
 
 set -eu
 
-version=1.0.0.9
+version=1.1.0.0
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 archive="$project_dir/qati-xpdm-${version}-ia64.zip"
@@ -75,8 +75,11 @@ for file in \
     package/qati.inf \
     package/qati.inf.license \
     tools/hmp_type.py \
+    tools/qtest-2d.py \
+    tools/qtest-edid.py \
     tools/make-dist.sh \
     tools/makefile \
+    tools/patch-pe-version.py \
     tools/qatitest.c \
     tools/sources
 do
@@ -87,7 +90,10 @@ done
 
 chmod 0755 \
     "$package_root/source/tools/hmp_type.py" \
-    "$package_root/source/tools/make-dist.sh"
+    "$package_root/source/tools/qtest-2d.py" \
+    "$package_root/source/tools/qtest-edid.py" \
+    "$package_root/source/tools/make-dist.sh" \
+    "$package_root/source/tools/patch-pe-version.py"
 
 (
     cd "$stage"

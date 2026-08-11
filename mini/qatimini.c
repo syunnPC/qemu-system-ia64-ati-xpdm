@@ -14,10 +14,21 @@
 #define QATI_MMIO_MIN_LENGTH        0x4000
 #define QATI_MIN_VRAM_LENGTH        (4 * 1024 * 1024)
 #define QATI_MAX_ACCESS_RANGES      3
+#define QATI_MAX_CRTC_WIDTH         4088
+
+/* Rage128 MONID(1-2) GPIO layout used by QEMU's ati_i2c(). */
+#define QATI_DDC_DATA_OUT           0x00000002UL
+#define QATI_DDC_CLOCK_OUT          0x00000004UL
+#define QATI_DDC_DATA_IN            0x00000200UL
+#define QATI_DDC_DATA_ENABLE        0x00020000UL
+#define QATI_DDC_CLOCK_ENABLE       0x00040000UL
+#define QATI_DDC_MONID_ENABLE       0x02000000UL
+#define QATI_DDC_ADDRESS            0x50
 
 typedef struct _QATI_MODE {
     ULONG Width;
     ULONG Height;
+    ULONG Frequency;
 } QATI_MODE, *PQATI_MODE;
 
 typedef struct _QATI_DEVICE_EXTENSION {
@@ -34,14 +45,63 @@ typedef struct _QATI_DEVICE_EXTENSION {
     ULONG CurrentStride;
     ULONG CursorOffset;
     BOOLEAN CursorShapeValid;
+    BOOLEAN EdidValid;
+    UCHAR Edid[QATI_EDID_BLOCK_SIZE];
+    ULONG ModeCount;
+    QATI_MODE Modes[QATI_MAX_MODE_COUNT];
+    ULONG MonitorWidthMillimeter;
+    ULONG MonitorHeightMillimeter;
     QATI_STATS Stats;
 } QATI_DEVICE_EXTENSION, *PQATI_DEVICE_EXTENSION;
 
-static const QATI_MODE g_QatiModes[QATI_MODE_COUNT] = {
-    {  640,  480 },
-    {  800,  600 },
-    { 1024,  768 },
-    { 1280, 1024 }
+static const QATI_MODE g_QatiSafeModes[] = {
+    {  640,  480, 60 },
+    {  800,  600, 60 },
+    { 1024,  768, 60 },
+    { 1280, 1024, 60 }
+};
+
+typedef struct _QATI_EDID_BIT_MODE {
+    UCHAR Byte;
+    UCHAR Mask;
+    USHORT Width;
+    USHORT Height;
+    UCHAR Frequency;
+} QATI_EDID_BIT_MODE, *PQATI_EDID_BIT_MODE;
+
+static const QATI_EDID_BIT_MODE g_QatiEstablishedModes[] = {
+    { 35, 0x80,  720,  400, 70 },
+    { 35, 0x40,  720,  400, 88 },
+    { 35, 0x20,  640,  480, 60 },
+    { 35, 0x10,  640,  480, 67 },
+    { 35, 0x08,  640,  480, 72 },
+    { 35, 0x04,  640,  480, 75 },
+    { 35, 0x02,  800,  600, 56 },
+    { 35, 0x01,  800,  600, 60 },
+    { 36, 0x80,  800,  600, 72 },
+    { 36, 0x40,  800,  600, 75 },
+    { 36, 0x20,  832,  624, 75 },
+    { 36, 0x08, 1024,  768, 60 },
+    { 36, 0x04, 1024,  768, 70 },
+    { 36, 0x02, 1024,  768, 75 },
+    { 36, 0x01, 1280, 1024, 75 },
+    { 37, 0x80, 1152,  870, 75 }
+};
+
+/* EDID additional standard timings descriptor, matching QEMU's generator. */
+static const QATI_EDID_BIT_MODE g_QatiAdditionalModes[] = {
+    { 10, 0x01, 1920, 1200, 60 },
+    {  9, 0x04, 1600, 1200, 60 },
+    {  9, 0x20, 1680, 1050, 60 },
+    {  8, 0x20, 1440,  900, 60 },
+    {  7, 0x02, 1280, 1024, 60 },
+    {  7, 0x08, 1280,  960, 60 },
+    {  7, 0x40, 1280,  768, 60 },
+    { 11, 0x20, 1920, 1440, 60 },
+    { 10, 0x08, 1856, 1392, 60 },
+    { 10, 0x20, 1792, 1344, 60 },
+    {  8, 0x02, 1440, 1050, 60 },
+    {  8, 0x80, 1360,  768, 60 }
 };
 
 static VOID
@@ -66,6 +126,409 @@ QatiReadRegister(
         (PULONG)(DeviceExtension->Mmio + Register));
 }
 
+static ULONG
+QatiDdcSetLines(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    BOOLEAN ClockHigh,
+    BOOLEAN DataHigh
+    )
+{
+    ULONG value;
+
+    value = QATI_DDC_MONID_ENABLE |
+            QATI_DDC_DATA_ENABLE |
+            QATI_DDC_CLOCK_ENABLE;
+    if (ClockHigh) {
+        value |= QATI_DDC_CLOCK_OUT;
+    }
+    if (DataHigh) {
+        value |= QATI_DDC_DATA_OUT;
+    }
+    QatiWriteRegister(DeviceExtension, QATI_REG_GPIO_MONID, value);
+    return QatiReadRegister(DeviceExtension, QATI_REG_GPIO_MONID);
+}
+
+static VOID
+QatiDdcStart(
+    PQATI_DEVICE_EXTENSION DeviceExtension
+    )
+{
+    QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
+    QatiDdcSetLines(DeviceExtension, TRUE, FALSE);
+    QatiDdcSetLines(DeviceExtension, FALSE, FALSE);
+}
+
+static VOID
+QatiDdcStop(
+    PQATI_DEVICE_EXTENSION DeviceExtension
+    )
+{
+    QatiDdcSetLines(DeviceExtension, FALSE, FALSE);
+    QatiDdcSetLines(DeviceExtension, TRUE, FALSE);
+    QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
+}
+
+static VOID
+QatiDdcWriteBit(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    BOOLEAN Bit
+    )
+{
+    QatiDdcSetLines(DeviceExtension, FALSE, Bit);
+    QatiDdcSetLines(DeviceExtension, TRUE, Bit);
+    QatiDdcSetLines(DeviceExtension, FALSE, Bit);
+}
+
+static BOOLEAN
+QatiDdcReadBit(
+    PQATI_DEVICE_EXTENSION DeviceExtension
+    )
+{
+    ULONG value;
+
+    QatiDdcSetLines(DeviceExtension, FALSE, TRUE);
+    value = QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
+    QatiDdcSetLines(DeviceExtension, FALSE, TRUE);
+    return (value & QATI_DDC_DATA_IN) != 0;
+}
+
+static BOOLEAN
+QatiDdcWriteByte(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    UCHAR Value
+    )
+{
+    UCHAR mask;
+
+    for (mask = 0x80; mask != 0; mask >>= 1) {
+        QatiDdcWriteBit(DeviceExtension, (Value & mask) != 0);
+    }
+    return !QatiDdcReadBit(DeviceExtension);
+}
+
+static UCHAR
+QatiDdcReadByte(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    BOOLEAN Acknowledge
+    )
+{
+    UCHAR value;
+    ULONG bit;
+
+    value = 0;
+    for (bit = 0; bit < 8; bit++) {
+        value = (UCHAR)(value << 1);
+        if (QatiDdcReadBit(DeviceExtension)) {
+            value |= 1;
+        }
+    }
+    QatiDdcWriteBit(DeviceExtension, !Acknowledge);
+    return value;
+}
+
+static BOOLEAN
+QatiEdidChecksumValid(
+    const UCHAR *Edid
+    )
+{
+    static const UCHAR header[8] = {
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
+    };
+    UCHAR checksum;
+    ULONG i;
+
+    if (VideoPortCompareMemory((PVOID)Edid, (PVOID)header, sizeof(header)) !=
+        sizeof(header)) {
+        return FALSE;
+    }
+
+    checksum = 0;
+    for (i = 0; i < QATI_EDID_BLOCK_SIZE; i++) {
+        checksum = (UCHAR)(checksum + Edid[i]);
+    }
+    return checksum == 0;
+}
+
+static BOOLEAN
+QatiReadEdid(
+    PQATI_DEVICE_EXTENSION DeviceExtension
+    )
+{
+    ULONG i;
+    BOOLEAN success;
+
+    /* Recover a transaction left in progress by firmware or another driver. */
+    QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
+    for (i = 0; i < 9; i++) {
+        QatiDdcSetLines(DeviceExtension, FALSE, TRUE);
+        QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
+    }
+    QatiDdcStop(DeviceExtension);
+
+    success = FALSE;
+    QatiDdcStart(DeviceExtension);
+    if (!QatiDdcWriteByte(
+            DeviceExtension, (UCHAR)(QATI_DDC_ADDRESS << 1)) ||
+        !QatiDdcWriteByte(DeviceExtension, 0)) {
+        goto Finished;
+    }
+
+    QatiDdcStart(DeviceExtension);
+    if (!QatiDdcWriteByte(
+            DeviceExtension,
+            (UCHAR)((QATI_DDC_ADDRESS << 1) | 1))) {
+        goto Finished;
+    }
+
+    for (i = 0; i < QATI_EDID_BLOCK_SIZE; i++) {
+        DeviceExtension->Edid[i] = QatiDdcReadByte(
+            DeviceExtension, i + 1 < QATI_EDID_BLOCK_SIZE);
+    }
+    success = QatiEdidChecksumValid(DeviceExtension->Edid);
+
+Finished:
+    QatiDdcStop(DeviceExtension);
+    if (!success) {
+        VideoPortZeroMemory(
+            DeviceExtension->Edid, sizeof(DeviceExtension->Edid));
+    }
+    DeviceExtension->EdidValid = success;
+    return success;
+}
+
+static BOOLEAN
+QatiModeFits(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    ULONG Width,
+    ULONG Height
+    )
+{
+    ULONGLONG required;
+    ULONG usableVram;
+
+    /* QEMU's Rage128 CRTC pitch is 11 bits in eight-byte units. */
+    if (Width < 320 || Height < 200 ||
+        (Width & 7) != 0 || Width > QATI_MAX_CRTC_WIDTH ||
+        Height > 4096) {
+        return FALSE;
+    }
+    if (DeviceExtension->VramLength <= QATI_CURSOR_BYTES) {
+        return FALSE;
+    }
+
+    usableVram = DeviceExtension->VramLength - QATI_CURSOR_BYTES;
+    required = (ULONGLONG)Width * Height *
+               (QATI_BITS_PER_PIXEL / 8);
+    return required <= usableVram;
+}
+
+static BOOLEAN
+QatiAddMode(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    ULONG Width,
+    ULONG Height,
+    ULONG Frequency
+    )
+{
+    ULONG i;
+    PQATI_MODE mode;
+
+    if (Frequency == 0 || Frequency > 1000) {
+        Frequency = 60;
+    }
+    if (!QatiModeFits(DeviceExtension, Width, Height)) {
+        return FALSE;
+    }
+    for (i = 0; i < DeviceExtension->ModeCount; i++) {
+        mode = &DeviceExtension->Modes[i];
+        if (mode->Width == Width && mode->Height == Height &&
+            mode->Frequency == Frequency) {
+            return TRUE;
+        }
+    }
+    if (DeviceExtension->ModeCount >= QATI_MAX_MODE_COUNT) {
+        return FALSE;
+    }
+
+    mode = &DeviceExtension->Modes[DeviceExtension->ModeCount++];
+    mode->Width = Width;
+    mode->Height = Height;
+    mode->Frequency = Frequency;
+    return TRUE;
+}
+
+static BOOLEAN
+QatiAddDetailedTiming(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    const UCHAR *Descriptor
+    )
+{
+    ULONG pixelClock;
+    ULONG width;
+    ULONG height;
+    ULONG horizontalBlank;
+    ULONG verticalBlank;
+    ULONG frequency;
+    ULONG widthMillimeter;
+    ULONG heightMillimeter;
+    ULONGLONG totalPixels;
+
+    pixelClock = Descriptor[0] | ((ULONG)Descriptor[1] << 8);
+    if (pixelClock == 0) {
+        return FALSE;
+    }
+
+    width = Descriptor[2] | ((ULONG)(Descriptor[4] & 0xf0) << 4);
+    horizontalBlank =
+        Descriptor[3] | ((ULONG)(Descriptor[4] & 0x0f) << 8);
+    height = Descriptor[5] | ((ULONG)(Descriptor[7] & 0xf0) << 4);
+    verticalBlank =
+        Descriptor[6] | ((ULONG)(Descriptor[7] & 0x0f) << 8);
+    if (width == 0 || height == 0) {
+        return FALSE;
+    }
+
+    totalPixels = (ULONGLONG)(width + horizontalBlank) *
+                  (height + verticalBlank);
+    if (totalPixels == 0) {
+        return FALSE;
+    }
+    frequency = (ULONG)(((ULONGLONG)pixelClock * 10000 +
+                         totalPixels / 2) / totalPixels);
+
+    widthMillimeter =
+        Descriptor[12] | ((ULONG)(Descriptor[14] & 0xf0) << 4);
+    heightMillimeter =
+        Descriptor[13] | ((ULONG)(Descriptor[14] & 0x0f) << 8);
+    if (widthMillimeter != 0 && heightMillimeter != 0) {
+        DeviceExtension->MonitorWidthMillimeter = widthMillimeter;
+        DeviceExtension->MonitorHeightMillimeter = heightMillimeter;
+    }
+    return QatiAddMode(
+        DeviceExtension, width, height, frequency);
+}
+
+static VOID
+QatiAddStandardTiming(
+    PQATI_DEVICE_EXTENSION DeviceExtension,
+    const UCHAR *Timing
+    )
+{
+    ULONG width;
+    ULONG height;
+    ULONG frequency;
+
+    if (Timing[0] == 0x01 && Timing[1] == 0x01) {
+        return;
+    }
+
+    width = ((ULONG)Timing[0] + 31) * 8;
+    switch (Timing[1] >> 6) {
+    case 0:
+        height = width * 10 / 16;
+        break;
+    case 1:
+        height = width * 3 / 4;
+        break;
+    case 2:
+        height = width * 4 / 5;
+        break;
+    default:
+        height = width * 9 / 16;
+        break;
+    }
+    frequency = (Timing[1] & 0x3f) + 60;
+    QatiAddMode(DeviceExtension, width, height, frequency);
+}
+
+static VOID
+QatiBuildModeList(
+    PQATI_DEVICE_EXTENSION DeviceExtension
+    )
+{
+    ULONG i;
+    ULONG descriptorOffset;
+
+    DeviceExtension->ModeCount = 0;
+    DeviceExtension->MonitorWidthMillimeter = 320;
+    DeviceExtension->MonitorHeightMillimeter = 240;
+
+    if (DeviceExtension->EdidValid) {
+        if (DeviceExtension->Edid[21] != 0 &&
+            DeviceExtension->Edid[22] != 0) {
+            DeviceExtension->MonitorWidthMillimeter =
+                DeviceExtension->Edid[21] * 10;
+            DeviceExtension->MonitorHeightMillimeter =
+                DeviceExtension->Edid[22] * 10;
+        }
+
+        /* EDID marks the first detailed timing as preferred. */
+        for (descriptorOffset = 54;
+             descriptorOffset + 18 <= 126;
+             descriptorOffset += 18) {
+            QatiAddDetailedTiming(
+                DeviceExtension,
+                &DeviceExtension->Edid[descriptorOffset]);
+        }
+        for (i = 38; i < 54; i += 2) {
+            QatiAddStandardTiming(
+                DeviceExtension, &DeviceExtension->Edid[i]);
+        }
+        for (i = 0;
+             i < sizeof(g_QatiEstablishedModes) /
+                 sizeof(g_QatiEstablishedModes[0]);
+             i++) {
+            const QATI_EDID_BIT_MODE *bitMode;
+
+            bitMode = &g_QatiEstablishedModes[i];
+            if (DeviceExtension->Edid[bitMode->Byte] & bitMode->Mask) {
+                QatiAddMode(
+                    DeviceExtension,
+                    bitMode->Width,
+                    bitMode->Height,
+                    bitMode->Frequency);
+            }
+        }
+
+        for (descriptorOffset = 54;
+             descriptorOffset + 18 <= 126;
+             descriptorOffset += 18) {
+            const UCHAR *descriptor;
+
+            descriptor = &DeviceExtension->Edid[descriptorOffset];
+            if (descriptor[0] != 0 || descriptor[1] != 0 ||
+                descriptor[2] != 0 || descriptor[3] != 0xf7) {
+                continue;
+            }
+            for (i = 0;
+                 i < sizeof(g_QatiAdditionalModes) /
+                     sizeof(g_QatiAdditionalModes[0]);
+                 i++) {
+                const QATI_EDID_BIT_MODE *bitMode;
+
+                bitMode = &g_QatiAdditionalModes[i];
+                if (descriptor[bitMode->Byte] & bitMode->Mask) {
+                    QatiAddMode(
+                        DeviceExtension,
+                        bitMode->Width,
+                        bitMode->Height,
+                        bitMode->Frequency);
+                }
+            }
+        }
+    }
+
+    for (i = 0;
+         i < sizeof(g_QatiSafeModes) / sizeof(g_QatiSafeModes[0]);
+         i++) {
+        QatiAddMode(
+            DeviceExtension,
+            g_QatiSafeModes[i].Width,
+            g_QatiSafeModes[i].Height,
+            g_QatiSafeModes[i].Frequency);
+    }
+}
+
 static VOID
 QatiFillModeInformation(
     PQATI_DEVICE_EXTENSION DeviceExtension,
@@ -74,19 +537,23 @@ QatiFillModeInformation(
     )
 {
     ULONG stride;
+    PQATI_MODE mode;
 
-    stride = g_QatiModes[ModeIndex].Width * (QATI_BITS_PER_PIXEL / 8);
+    mode = &DeviceExtension->Modes[ModeIndex];
+    stride = mode->Width * (QATI_BITS_PER_PIXEL / 8);
     VideoPortZeroMemory(ModeInformation, sizeof(*ModeInformation));
     ModeInformation->Length = sizeof(*ModeInformation);
     ModeInformation->ModeIndex = ModeIndex;
-    ModeInformation->VisScreenWidth = g_QatiModes[ModeIndex].Width;
-    ModeInformation->VisScreenHeight = g_QatiModes[ModeIndex].Height;
+    ModeInformation->VisScreenWidth = mode->Width;
+    ModeInformation->VisScreenHeight = mode->Height;
     ModeInformation->ScreenStride = stride;
     ModeInformation->NumberOfPlanes = 1;
     ModeInformation->BitsPerPlane = QATI_BITS_PER_PIXEL;
-    ModeInformation->Frequency = 60;
-    ModeInformation->XMillimeter = 320;
-    ModeInformation->YMillimeter = 240;
+    ModeInformation->Frequency = mode->Frequency;
+    ModeInformation->XMillimeter =
+        DeviceExtension->MonitorWidthMillimeter;
+    ModeInformation->YMillimeter =
+        DeviceExtension->MonitorHeightMillimeter;
     ModeInformation->NumberRedBits = 8;
     ModeInformation->NumberGreenBits = 8;
     ModeInformation->NumberBlueBits = 8;
@@ -96,15 +563,13 @@ QatiFillModeInformation(
     ModeInformation->AttributeFlags =
         VIDEO_MODE_COLOR |
         VIDEO_MODE_GRAPHICS |
-        VIDEO_MODE_LINEAR |
-        VIDEO_MODE_NO_OFF_SCREEN;
+        VIDEO_MODE_LINEAR;
     ModeInformation->VideoMemoryBitmapWidth =
-        g_QatiModes[ModeIndex].Width;
+        mode->Width;
     ModeInformation->VideoMemoryBitmapHeight =
-        g_QatiModes[ModeIndex].Height;
+        DeviceExtension->VramLength / ModeInformation->ScreenStride;
     ModeInformation->DriverSpecificAttributeFlags = 0;
 
-    UNREFERENCED_PARAMETER(DeviceExtension);
 }
 
 static VP_STATUS
@@ -121,12 +586,12 @@ QatiSetMode(
 
     modeIndex = RequestedMode &
         ~(VIDEO_MODE_NO_ZERO_MEMORY | VIDEO_MODE_MAP_MEM_LINEAR);
-    if (modeIndex >= QATI_MODE_COUNT) {
+    if (modeIndex >= DeviceExtension->ModeCount) {
         return ERROR_INVALID_PARAMETER;
     }
 
-    width = g_QatiModes[modeIndex].Width;
-    height = g_QatiModes[modeIndex].Height;
+    width = DeviceExtension->Modes[modeIndex].Width;
+    height = DeviceExtension->Modes[modeIndex].Height;
     stride = width * (QATI_BITS_PER_PIXEL / 8);
     clearLength = stride * height;
     if (clearLength > DeviceExtension->VramLength - QATI_CURSOR_BYTES) {
@@ -468,16 +933,47 @@ QatiFindAdapter(
         return ERROR_INVALID_PARAMETER;
     }
 
+    if (QatiReadEdid(deviceExtension)) {
+        VideoPortDebugPrint(
+            0,
+            "QATI: DDC EDID read succeeded, preferred descriptor "
+            "%02x%02x\n",
+            deviceExtension->Edid[55],
+            deviceExtension->Edid[54]);
+    } else {
+        VideoPortDebugPrint(
+            0,
+            "QATI: DDC EDID unavailable, using safe modes\n");
+    }
+    QatiBuildModeList(deviceExtension);
+    if (deviceExtension->ModeCount == 0) {
+        VideoPortDebugPrint(0, "QATI: no mode fits available VRAM\n");
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
     ConfigInfo->NumEmulatorAccessEntries = 0;
     ConfigInfo->EmulatorAccessEntries = NULL;
     ConfigInfo->HardwareStateSize = 0;
     ConfigInfo->VdmPhysicalVideoMemoryLength = 0;
 
     deviceExtension->Stats.Version = QATI_STATS_VERSION;
+    deviceExtension->Stats.EdidValid = deviceExtension->EdidValid;
+    deviceExtension->Stats.ModeCount = deviceExtension->ModeCount;
+    deviceExtension->Stats.PreferredWidth =
+        deviceExtension->Modes[0].Width;
+    deviceExtension->Stats.PreferredHeight =
+        deviceExtension->Modes[0].Height;
+    deviceExtension->Stats.PreferredFrequency =
+        deviceExtension->Modes[0].Frequency;
     VideoPortDebugPrint(
         0,
-        "QATI: HwFindAdapter succeeded: vram=%lu\n",
-        deviceExtension->VramLength);
+        "QATI: HwFindAdapter succeeded: vram=%lu modes=%lu "
+        "preferred=%lux%lu@%lu\n",
+        deviceExtension->VramLength,
+        deviceExtension->ModeCount,
+        deviceExtension->Modes[0].Width,
+        deviceExtension->Modes[0].Height,
+        deviceExtension->Modes[0].Frequency);
     return NO_ERROR;
 }
 
@@ -515,7 +1011,7 @@ QatiStartIO(
         } else {
             PVIDEO_NUM_MODES numberModes;
             numberModes = (PVIDEO_NUM_MODES)RequestPacket->OutputBuffer;
-            numberModes->NumModes = QATI_MODE_COUNT;
+            numberModes->NumModes = deviceExtension->ModeCount;
             numberModes->ModeInformationLength =
                 sizeof(VIDEO_MODE_INFORMATION);
             status = NO_ERROR;
@@ -525,22 +1021,24 @@ QatiStartIO(
 
     case IOCTL_VIDEO_QUERY_AVAIL_MODES:
         if (RequestPacket->OutputBufferLength <
-            QATI_MODE_COUNT * sizeof(VIDEO_MODE_INFORMATION)) {
+            deviceExtension->ModeCount * sizeof(VIDEO_MODE_INFORMATION)) {
             status = ERROR_INSUFFICIENT_BUFFER;
             information =
-                QATI_MODE_COUNT * sizeof(VIDEO_MODE_INFORMATION);
+                deviceExtension->ModeCount *
+                sizeof(VIDEO_MODE_INFORMATION);
         } else {
             PVIDEO_MODE_INFORMATION modeInformation;
             ULONG i;
             modeInformation =
                 (PVIDEO_MODE_INFORMATION)RequestPacket->OutputBuffer;
-            for (i = 0; i < QATI_MODE_COUNT; i++) {
+            for (i = 0; i < deviceExtension->ModeCount; i++) {
                 QatiFillModeInformation(
                     deviceExtension, i, &modeInformation[i]);
             }
             status = NO_ERROR;
             information =
-                QATI_MODE_COUNT * sizeof(VIDEO_MODE_INFORMATION);
+                deviceExtension->ModeCount *
+                sizeof(VIDEO_MODE_INFORMATION);
         }
         break;
 
@@ -595,13 +1093,90 @@ QatiStartIO(
                 &inIoSpace,
                 &virtualAddress);
             if (status == NO_ERROR) {
+                ULONG videoRamLength;
+
+                videoRamLength =
+                    (deviceExtension->VramLength /
+                     deviceExtension->CurrentStride) *
+                    deviceExtension->CurrentStride;
                 memoryInformation->VideoRamBase = virtualAddress;
-                memoryInformation->VideoRamLength = length;
+                memoryInformation->VideoRamLength = videoRamLength;
                 memoryInformation->FrameBufferBase = virtualAddress;
                 memoryInformation->FrameBufferLength =
                     deviceExtension->CurrentStride *
                     deviceExtension->CurrentHeight;
                 information = sizeof(VIDEO_MEMORY_INFORMATION);
+            }
+        }
+        break;
+
+    case IOCTL_VIDEO_SHARE_VIDEO_MEMORY:
+        if (RequestPacket->InputBufferLength <
+                sizeof(VIDEO_SHARE_MEMORY) ||
+            RequestPacket->OutputBufferLength <
+                sizeof(VIDEO_SHARE_MEMORY_INFORMATION)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            information = sizeof(VIDEO_SHARE_MEMORY_INFORMATION);
+        } else {
+            PVIDEO_SHARE_MEMORY shareMemory;
+            PVIDEO_SHARE_MEMORY_INFORMATION shareInformation;
+            PHYSICAL_ADDRESS physicalAddress;
+            PVOID virtualAddress;
+            ULONG viewOffset;
+            ULONG viewSize;
+            ULONG inIoSpace;
+
+            shareMemory =
+                (PVIDEO_SHARE_MEMORY)RequestPacket->InputBuffer;
+            shareInformation =
+                (PVIDEO_SHARE_MEMORY_INFORMATION)
+                    RequestPacket->OutputBuffer;
+            viewOffset = shareMemory->ViewOffset;
+            viewSize = shareMemory->ViewSize;
+            virtualAddress = shareMemory->ProcessHandle;
+            if (viewSize == 0 ||
+                viewOffset >= deviceExtension->VramLength ||
+                viewSize > deviceExtension->VramLength - viewOffset) {
+                status = ERROR_INVALID_PARAMETER;
+                break;
+            }
+
+            physicalAddress = deviceExtension->FrameBufferPhysical;
+            physicalAddress.QuadPart += viewOffset;
+            inIoSpace =
+                VIDEO_MEMORY_SPACE_MEMORY |
+                VIDEO_MEMORY_SPACE_USER_MODE;
+            status = VideoPortMapMemory(
+                HwDeviceExtension,
+                physicalAddress,
+                &viewSize,
+                &inIoSpace,
+                &virtualAddress);
+            if (status == NO_ERROR) {
+                shareInformation->SharedViewOffset = viewOffset;
+                shareInformation->SharedViewSize = viewSize;
+                shareInformation->VirtualAddress = virtualAddress;
+                information = sizeof(*shareInformation);
+            }
+        }
+        break;
+
+    case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY:
+        if (RequestPacket->InputBufferLength <
+                sizeof(VIDEO_SHARE_MEMORY)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            PVIDEO_SHARE_MEMORY shareMemory;
+
+            shareMemory =
+                (PVIDEO_SHARE_MEMORY)RequestPacket->InputBuffer;
+            if (shareMemory->RequestedVirtualAddress == NULL) {
+                status = ERROR_INVALID_PARAMETER;
+            } else {
+                status = VideoPortUnmapMemory(
+                    HwDeviceExtension,
+                    shareMemory->RequestedVirtualAddress,
+                    shareMemory->ProcessHandle);
             }
         }
         break;
@@ -778,13 +1353,33 @@ QatiGetVideoChildDescriptor(
     PULONG Unused
     )
 {
-    UNREFERENCED_PARAMETER(HwDeviceExtension);
-    UNREFERENCED_PARAMETER(ChildEnumInfo);
-    UNREFERENCED_PARAMETER(ChildType);
-    UNREFERENCED_PARAMETER(ChildDescriptor);
-    UNREFERENCED_PARAMETER(ChildId);
-    UNREFERENCED_PARAMETER(Unused);
-    return ERROR_NO_MORE_DEVICES;
+    PQATI_DEVICE_EXTENSION deviceExtension;
+
+    deviceExtension = (PQATI_DEVICE_EXTENSION)HwDeviceExtension;
+    *Unused = 0;
+
+    if (ChildEnumInfo->ChildIndex == DISPLAY_ADAPTER_HW_ID) {
+        *ChildType = VideoChip;
+        *ChildId = DISPLAY_ADAPTER_HW_ID;
+        return VIDEO_ENUM_MORE_DEVICES;
+    }
+    if (ChildEnumInfo->ChildIndex != 1) {
+        return VIDEO_ENUM_NO_MORE_DEVICES;
+    }
+
+    *ChildType = Monitor;
+    *ChildId = 1;
+    if (deviceExtension->EdidValid) {
+        if (ChildDescriptor == NULL ||
+            ChildEnumInfo->ChildDescriptorSize < QATI_EDID_BLOCK_SIZE) {
+            return VIDEO_ENUM_INVALID_DEVICE;
+        }
+        VideoPortMoveMemory(
+            ChildDescriptor,
+            deviceExtension->Edid,
+            QATI_EDID_BLOCK_SIZE);
+    }
+    return VIDEO_ENUM_MORE_DEVICES;
 }
 
 ULONG
