@@ -394,6 +394,156 @@ QatiRunCursorTest(
     return TRUE;
 }
 
+static BOOL
+QatiRunAlphaCursorTest(
+    int Width,
+    int Height
+    )
+{
+    static const char className[] = "QatiAlphaCursorTestWindow";
+    BITMAPINFO bitmapInfo;
+    ICONINFO iconInfo;
+    WNDCLASSA windowClass;
+    HINSTANCE instance;
+    HCURSOR cursor;
+    HCURSOR previousCursor;
+    HBITMAP colorBitmap;
+    HBITMAP maskBitmap;
+    HWND window;
+    MSG message;
+    PULONG pixels;
+    BYTE maskBits[32 * 4];
+    ULONG alpha;
+    ULONG red;
+    ULONG green;
+    ULONG blue;
+    int x;
+    int y;
+    int i;
+
+    ZeroMemory(&bitmapInfo, sizeof(bitmapInfo));
+    bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+    bitmapInfo.bmiHeader.biWidth = 32;
+    bitmapInfo.bmiHeader.biHeight = -32;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+    pixels = NULL;
+    colorBitmap = CreateDIBSection(
+        NULL,
+        &bitmapInfo,
+        DIB_RGB_COLORS,
+        (PVOID *)&pixels,
+        NULL,
+        0);
+    ZeroMemory(maskBits, sizeof(maskBits));
+    maskBitmap = CreateBitmap(32, 32, 1, 1, maskBits);
+    if (colorBitmap == NULL || pixels == NULL || maskBitmap == NULL) {
+        if (colorBitmap != NULL) {
+            DeleteObject(colorBitmap);
+        }
+        if (maskBitmap != NULL) {
+            DeleteObject(maskBitmap);
+        }
+        return FALSE;
+    }
+    ZeroMemory(pixels, 32 * 32 * sizeof(ULONG));
+
+    for (y = 0; y < 32; y++) {
+        for (x = 0; x < 32; x++) {
+            if (x <= y / 2 || (x >= 8 && x < 20 && y >= 20 && y < 25)) {
+                alpha = x < 8 ? 0xff : 0xa0;
+                red = (0xff * alpha + 127) / 255;
+                green = (0x80 * alpha + 127) / 255;
+                blue = (0x20 * alpha + 127) / 255;
+                pixels[y * 32 + x] =
+                    (alpha << 24) | (red << 16) | (green << 8) | blue;
+            }
+        }
+    }
+
+    ZeroMemory(&iconInfo, sizeof(iconInfo));
+    iconInfo.fIcon = FALSE;
+    iconInfo.xHotspot = 0;
+    iconInfo.yHotspot = 0;
+    iconInfo.hbmMask = maskBitmap;
+    iconInfo.hbmColor = colorBitmap;
+    cursor = (HCURSOR)CreateIconIndirect(&iconInfo);
+    DeleteObject(maskBitmap);
+    DeleteObject(colorBitmap);
+    if (cursor == NULL) {
+        return FALSE;
+    }
+
+    instance = GetModuleHandle(NULL);
+    ZeroMemory(&windowClass, sizeof(windowClass));
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = cursor;
+    windowClass.lpszClassName = className;
+    if (!RegisterClassA(&windowClass)) {
+        DestroyCursor(cursor);
+        return FALSE;
+    }
+
+    window = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        className,
+        "",
+        WS_POPUP | WS_VISIBLE,
+        Width / 2 - 32,
+        Height / 2 - 32,
+        64,
+        64,
+        NULL,
+        NULL,
+        instance,
+        NULL);
+    if (window == NULL) {
+        UnregisterClassA(className, instance);
+        DestroyCursor(cursor);
+        return FALSE;
+    }
+
+    SetCursorPos(Width / 2, Height / 2);
+    previousCursor = SetCursor(cursor);
+    for (i = 0; i < 20; i++) {
+        while (PeekMessage(&message, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessage(&message);
+        }
+        Sleep(10);
+    }
+    SetCursor(previousCursor);
+    DestroyWindow(window);
+    UnregisterClassA(className, instance);
+    DestroyCursor(cursor);
+    return TRUE;
+}
+
+static BOOL
+QatiHardwareIdentityValid(
+    const QATI_STATS *Stats
+    )
+{
+    ULONG atiFeatures;
+
+    atiFeatures = QATI_CAP_RADEON_2D |
+                  QATI_CAP_ARGB_CURSOR;
+    if (Stats->DeviceId == QATI_DEVICE_ID_RAGE128_PF) {
+        return (Stats->Capabilities & atiFeatures) == 0;
+    }
+    if (Stats->DeviceId == QATI_DEVICE_ID_RADEON_QY) {
+        return (Stats->Capabilities & atiFeatures) == atiFeatures;
+    }
+    if (Stats->DeviceId == QATI_DEVICE_ID_ES1000) {
+        return (Stats->Capabilities &
+                (QATI_CAP_RADEON_2D | QATI_CAP_ARGB_CURSOR)) ==
+                   (QATI_CAP_RADEON_2D | QATI_CAP_ARGB_CURSOR);
+    }
+    return FALSE;
+}
+
 int __cdecl
 main(
     int ArgumentCount,
@@ -436,8 +586,11 @@ main(
     BOOL textOk;
     BOOL cursorPositionOk;
     BOOL cursorTestOk;
+    BOOL alphaCursorExpected;
+    BOOL alphaCursorTestOk;
     BOOL activeModeOk;
     BOOL preferredModeOk;
+    BOOL hardwareIdentityOk;
     BOOL statsAccelerationOk;
     QATI_STATS statsBefore;
     QATI_STATS statsAfter;
@@ -626,6 +779,10 @@ main(
 
     QatiRunDirectDrawTest(frequency, output, &directDrawResult);
     cursorTestOk = QatiRunCursorTest(width, height);
+    alphaCursorExpected = statsBeforeOk &&
+        (statsBefore.Capabilities & QATI_CAP_ARGB_CURSOR) != 0;
+    alphaCursorTestOk = !alphaCursorExpected ||
+        QatiRunAlphaCursorTest(width, height);
 
     statsAfterOk = ExtEscape(
         screen,
@@ -642,6 +799,8 @@ main(
          (statsAfter.PreferredWidth == (ULONG)atoi(Arguments[2]) &&
           statsAfter.PreferredHeight == (ULONG)atoi(Arguments[3]) &&
           statsAfter.PreferredFrequency == (ULONG)requestedFrequency));
+    hardwareIdentityOk = statsAfterOk &&
+        QatiHardwareIdentityValid(&statsAfter);
     statsAccelerationOk = statsBeforeOk && statsAfterOk &&
         statsAfter.Version == QATI_STATS_VERSION &&
         statsAfter.FillCommands > statsBefore.FillCommands &&
@@ -669,6 +828,8 @@ main(
     fprintf(output, "test_pixel=%06lx\n",
             (unsigned long)(testPixel & 0x00ffffff));
     fprintf(output, "cursor_test_ok=%d\n", cursorTestOk);
+    fprintf(output, "alpha_cursor_expected=%d\n", alphaCursorExpected);
+    fprintf(output, "alpha_cursor_test_ok=%d\n", alphaCursorTestOk);
     fprintf(output, "directdraw_available=%d\n",
             directDrawResult.Available);
     fprintf(output, "directdraw_caps_valid=%d\n",
@@ -700,11 +861,16 @@ main(
     fprintf(output, "stats_before_ok=%d\n", statsBeforeOk);
     fprintf(output, "stats_after_ok=%d\n", statsAfterOk);
     fprintf(output, "preferred_mode_ok=%d\n", preferredModeOk);
+    fprintf(output, "hardware_identity_ok=%d\n", hardwareIdentityOk);
     fprintf(output, "stats_acceleration_ok=%d\n",
             statsAccelerationOk);
     if (statsBeforeOk && statsAfterOk) {
         fprintf(output, "stats_version=%lu\n",
                 statsAfter.Version);
+        fprintf(output, "device_id=%04lx\n",
+                statsAfter.DeviceId);
+        fprintf(output, "capabilities=%08lx\n",
+                statsAfter.Capabilities);
         fprintf(output, "edid_valid=%lu\n",
                 statsAfter.EdidValid);
         fprintf(output, "driver_mode_count=%lu\n",
@@ -746,6 +912,7 @@ main(
     fclose(output);
     return requestedModeFound && activeModeOk &&
            fillOk && copyOk && textOk && cursorTestOk &&
+           alphaCursorTestOk && hardwareIdentityOk &&
            directDrawResult.Available &&
            directDrawResult.CapsValid &&
            directDrawResult.SurfaceCreateOk &&

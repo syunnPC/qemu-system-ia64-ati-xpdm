@@ -3,7 +3,7 @@ Signature="$Windows NT$"
 Provider=%Qemu%
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
-DriverVer=08/11/2026,1.1.0.0
+DriverVer=08/29/2026,2.0.0.2
 CatalogFile=qati.cat
 
 [DestinationDirs]
@@ -11,18 +11,31 @@ Qati.Miniport=12
 Qati.Display=11
 
 [Manufacturer]
-%Qemu%=Qati.Models,NTia64,NTia64.6.1
+%Qemu%=Qati.Models,NTia64,NTia64.6.0,NTia64.6.1
 
 [Qati.Models.NTia64]
-%Qati.DeviceDesc%=Qati.Install,PCI\VEN_1002&DEV_5046
+%Qati.Rage128.DeviceDesc%=Qati.Install,PCI\VEN_1002&DEV_5046
+%Qati.RV100.DeviceDesc%=Qati.Install,PCI\VEN_1002&DEV_5159
+%Qati.ES1000.DeviceDesc%=Qati.Install,PCI\VEN_1002&DEV_515E
+
+[Qati.Models.NTia64.6.0]
+%Qati.Rage128.DeviceDesc%=Qati.Install.Vista,PCI\VEN_1002&DEV_5046
+%Qati.RV100.DeviceDesc%=Qati.Install.Vista,PCI\VEN_1002&DEV_5159
+%Qati.ES1000.DeviceDesc%=Qati.Install.Vista,PCI\VEN_1002&DEV_515E
 
 [Qati.Models.NTia64.6.1]
-%Qati.DeviceDesc%=Qati.Install.Win7,PCI\VEN_1002&DEV_5046
+%Qati.Rage128.DeviceDesc%=Qati.Install.Win7,PCI\VEN_1002&DEV_5046
+%Qati.RV100.DeviceDesc%=Qati.Install.Win7,PCI\VEN_1002&DEV_5159
+%Qati.ES1000.DeviceDesc%=Qati.Install.Win7,PCI\VEN_1002&DEV_515E
 
 [Qati.Install]
 CopyFiles=Qati.Miniport,Qati.Display
 
 [Qati.Install.NT]
+CopyFiles=Qati.Miniport,Qati.Display
+
+[Qati.Install.Vista]
+FeatureScore=FC
 CopyFiles=Qati.Miniport,Qati.Display
 
 [Qati.Install.Win7]
@@ -39,6 +52,9 @@ qatidisp.dll
 AddService=qatimini,0x00000002,Qati.Service,Qati.EventLog
 
 [Qati.Install.NT.Services]
+AddService=qatimini,0x00000002,Qati.Service,Qati.EventLog
+
+[Qati.Install.Vista.Services]
 AddService=qatimini,0x00000002,Qati.Service,Qati.EventLog
 
 [Qati.Install.Win7.Services]
@@ -64,6 +80,9 @@ AddReg=Qati.SoftwareSettings
 [Qati.Install.NT.SoftwareSettings]
 AddReg=Qati.SoftwareSettings
 
+[Qati.Install.Vista.SoftwareSettings]
+AddReg=Qati.SoftwareSettings
+
 [Qati.Install.Win7.SoftwareSettings]
 AddReg=Qati.SoftwareSettings
 
@@ -72,11 +91,15 @@ HKR,,InstalledDisplayDrivers,0x00010000,qatidisp
 HKR,,VgaCompatible,0x00010001,1
 HKR,,Attach.ToDesktop,0x00010001,1
 HKR,,DefaultSettings.BitsPerPel,0x00010001,32
+HKR,,Acceleration.Level,0x00010001,0
 
 [Qati.Install.GeneralConfigData]
 MaximumNumberOfDevices=1
 
 [Qati.Install.NT.GeneralConfigData]
+MaximumNumberOfDevices=1
+
+[Qati.Install.Vista.GeneralConfigData]
 MaximumNumberOfDevices=1
 
 [Qati.Install.Win7.GeneralConfigData]
@@ -94,5 +117,7 @@ qatidisp.dll=1
 
 [Strings]
 Qemu="QEMU"
-Qati.DeviceDesc="QEMU ATI Rage128 XPDM"
-DiskName="QEMU ATI Rage128 XPDM Installation Media"
+Qati.Rage128.DeviceDesc="QEMU ATI Rage128 Pro XPDM"
+Qati.RV100.DeviceDesc="QEMU ATI Radeon RV100 XPDM"
+Qati.ES1000.DeviceDesc="QEMU ATI Radeon ES1000 XPDM"
+DiskName="QEMU ATI XPDM Installation Media"

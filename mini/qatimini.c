@@ -17,12 +17,19 @@
 #define QATI_MAX_CRTC_WIDTH         4088
 
 /* Rage128 MONID(1-2) GPIO layout used by QEMU's ati_i2c(). */
-#define QATI_DDC_DATA_OUT           0x00000002UL
-#define QATI_DDC_CLOCK_OUT          0x00000004UL
-#define QATI_DDC_DATA_IN            0x00000200UL
-#define QATI_DDC_DATA_ENABLE        0x00020000UL
-#define QATI_DDC_CLOCK_ENABLE       0x00040000UL
-#define QATI_DDC_MONID_ENABLE       0x02000000UL
+#define QATI_R128_DDC_DATA_OUT      0x00000002UL
+#define QATI_R128_DDC_CLOCK_OUT     0x00000004UL
+#define QATI_R128_DDC_DATA_IN       0x00000200UL
+#define QATI_R128_DDC_DATA_ENABLE   0x00020000UL
+#define QATI_R128_DDC_CLOCK_ENABLE  0x00040000UL
+#define QATI_R128_DDC_MONID_ENABLE  0x02000000UL
+
+/* Radeon VGA_DDC GPIO layout. */
+#define QATI_R100_DDC_DATA_OUT      0x00000001UL
+#define QATI_R100_DDC_CLOCK_OUT     0x00000002UL
+#define QATI_R100_DDC_DATA_IN       0x00000100UL
+#define QATI_R100_DDC_DATA_ENABLE   0x00010000UL
+#define QATI_R100_DDC_CLOCK_ENABLE  0x00020000UL
 #define QATI_DDC_ADDRESS            0x50
 
 typedef struct _QATI_MODE {
@@ -32,6 +39,8 @@ typedef struct _QATI_MODE {
 } QATI_MODE, *PQATI_MODE;
 
 typedef struct _QATI_DEVICE_EXTENSION {
+    ULONG DeviceId;
+    ULONG Capabilities;
     PHYSICAL_ADDRESS FrameBufferPhysical;
     PHYSICAL_ADDRESS MmioPhysical;
     ULONG FrameBufferApertureLength;
@@ -44,6 +53,8 @@ typedef struct _QATI_DEVICE_EXTENSION {
     ULONG CurrentHeight;
     ULONG CurrentStride;
     ULONG CursorOffset;
+    ULONG CursorFormat;
+    ULONG CursorStride;
     BOOLEAN CursorShapeValid;
     BOOLEAN EdidValid;
     UCHAR Edid[QATI_EDID_BLOCK_SIZE];
@@ -59,6 +70,12 @@ static const QATI_MODE g_QatiSafeModes[] = {
     {  800,  600, 60 },
     { 1024,  768, 60 },
     { 1280, 1024, 60 }
+};
+
+static const ULONG g_QatiSupportedDeviceIds[] = {
+    QATI_DEVICE_ID_RAGE128_PF,
+    QATI_DEVICE_ID_RADEON_QY,
+    QATI_DEVICE_ID_ES1000
 };
 
 typedef struct _QATI_EDID_BIT_MODE {
@@ -126,6 +143,49 @@ QatiReadRegister(
         (PULONG)(DeviceExtension->Mmio + Register));
 }
 
+static BOOLEAN
+QatiIsRadeon(
+    PQATI_DEVICE_EXTENSION DeviceExtension
+    )
+{
+    return DeviceExtension->DeviceId == QATI_DEVICE_ID_RADEON_QY ||
+           DeviceExtension->DeviceId == QATI_DEVICE_ID_ES1000;
+}
+
+static ULONG
+QatiCapabilitiesForDevice(
+    ULONG DeviceId
+    )
+{
+    if (DeviceId == QATI_DEVICE_ID_RADEON_QY) {
+        return QATI_CAP_RADEON_2D |
+               QATI_CAP_ARGB_CURSOR;
+    }
+    if (DeviceId == QATI_DEVICE_ID_ES1000) {
+        return QATI_CAP_RADEON_2D |
+               QATI_CAP_ARGB_CURSOR;
+    }
+    return 0;
+}
+
+static BOOLEAN
+QatiDeviceIdSupported(
+    ULONG DeviceId
+    )
+{
+    ULONG i;
+
+    for (i = 0;
+         i < sizeof(g_QatiSupportedDeviceIds) /
+             sizeof(g_QatiSupportedDeviceIds[0]);
+         i++) {
+        if (g_QatiSupportedDeviceIds[i] == DeviceId) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static ULONG
 QatiDdcSetLines(
     PQATI_DEVICE_EXTENSION DeviceExtension,
@@ -133,19 +193,33 @@ QatiDdcSetLines(
     BOOLEAN DataHigh
     )
 {
+    ULONG registerOffset;
+    ULONG dataOut;
+    ULONG clockOut;
     ULONG value;
 
-    value = QATI_DDC_MONID_ENABLE |
-            QATI_DDC_DATA_ENABLE |
-            QATI_DDC_CLOCK_ENABLE;
+    if (QatiIsRadeon(DeviceExtension)) {
+        registerOffset = QATI_REG_GPIO_VGA_DDC;
+        dataOut = QATI_R100_DDC_DATA_OUT;
+        clockOut = QATI_R100_DDC_CLOCK_OUT;
+        value = QATI_R100_DDC_DATA_ENABLE |
+                QATI_R100_DDC_CLOCK_ENABLE;
+    } else {
+        registerOffset = QATI_REG_GPIO_MONID;
+        dataOut = QATI_R128_DDC_DATA_OUT;
+        clockOut = QATI_R128_DDC_CLOCK_OUT;
+        value = QATI_R128_DDC_MONID_ENABLE |
+                QATI_R128_DDC_DATA_ENABLE |
+                QATI_R128_DDC_CLOCK_ENABLE;
+    }
     if (ClockHigh) {
-        value |= QATI_DDC_CLOCK_OUT;
+        value |= clockOut;
     }
     if (DataHigh) {
-        value |= QATI_DDC_DATA_OUT;
+        value |= dataOut;
     }
-    QatiWriteRegister(DeviceExtension, QATI_REG_GPIO_MONID, value);
-    return QatiReadRegister(DeviceExtension, QATI_REG_GPIO_MONID);
+    QatiWriteRegister(DeviceExtension, registerOffset, value);
+    return QatiReadRegister(DeviceExtension, registerOffset);
 }
 
 static VOID
@@ -189,7 +263,9 @@ QatiDdcReadBit(
     QatiDdcSetLines(DeviceExtension, FALSE, TRUE);
     value = QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
     QatiDdcSetLines(DeviceExtension, FALSE, TRUE);
-    return (value & QATI_DDC_DATA_IN) != 0;
+    return (value & (QatiIsRadeon(DeviceExtension) ?
+                     QATI_R100_DDC_DATA_IN :
+                     QATI_R128_DDC_DATA_IN)) != 0;
 }
 
 static BOOLEAN
@@ -257,7 +333,7 @@ QatiReadEdid(
     ULONG i;
     BOOLEAN success;
 
-    /* Recover a transaction left in progress by firmware or another driver. */
+    /* Recover the DDC bus before reading EDID. */
     QatiDdcSetLines(DeviceExtension, TRUE, TRUE);
     for (i = 0; i < 9; i++) {
         QatiDdcSetLines(DeviceExtension, FALSE, TRUE);
@@ -306,17 +382,19 @@ QatiModeFits(
     ULONGLONG required;
     ULONG usableVram;
 
-    /* QEMU's Rage128 CRTC pitch is 11 bits in eight-byte units. */
+    /* CRTC pitch uses 11 bits in eight-pixel units. Radeon 2D pitch
+     * requires 64-byte alignment. */
     if (Width < 320 || Height < 200 ||
         (Width & 7) != 0 || Width > QATI_MAX_CRTC_WIDTH ||
-        Height > 4096) {
+        Height > 4096 ||
+        (QatiIsRadeon(DeviceExtension) && (Width & 15) != 0)) {
         return FALSE;
     }
-    if (DeviceExtension->VramLength <= QATI_CURSOR_BYTES) {
+    if (DeviceExtension->VramLength <= QATI_CURSOR_RESERVE_BYTES) {
         return FALSE;
     }
 
-    usableVram = DeviceExtension->VramLength - QATI_CURSOR_BYTES;
+    usableVram = DeviceExtension->VramLength - QATI_CURSOR_RESERVE_BYTES;
     required = (ULONGLONG)Width * Height *
                (QATI_BITS_PER_PIXEL / 8);
     return required <= usableVram;
@@ -462,7 +540,7 @@ QatiBuildModeList(
                 DeviceExtension->Edid[22] * 10;
         }
 
-        /* EDID marks the first detailed timing as preferred. */
+        /* Add detailed timings before other EDID modes. */
         for (descriptorOffset = 54;
              descriptorOffset + 18 <= 126;
              descriptorOffset += 18) {
@@ -594,7 +672,8 @@ QatiSetMode(
     height = DeviceExtension->Modes[modeIndex].Height;
     stride = width * (QATI_BITS_PER_PIXEL / 8);
     clearLength = stride * height;
-    if (clearLength > DeviceExtension->VramLength - QATI_CURSOR_BYTES) {
+    if (clearLength >
+        DeviceExtension->VramLength - QATI_CURSOR_RESERVE_BYTES) {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
 
@@ -610,17 +689,31 @@ QatiSetMode(
     QatiWriteRegister(DeviceExtension, QATI_REG_CRTC_OFFSET_CNTL, 0);
     QatiWriteRegister(DeviceExtension, QATI_REG_CRTC_PITCH, width / 8);
 
-    QatiWriteRegister(DeviceExtension, QATI_REG_DEFAULT_OFFSET, 0);
-    QatiWriteRegister(DeviceExtension, QATI_REG_DEFAULT_PITCH, width / 8);
-    QatiWriteRegister(DeviceExtension, QATI_REG_DEFAULT_SC_BOTTOM_RIGHT,
-                      ((height - 1) << 16) | (width - 1));
+    if (QatiIsRadeon(DeviceExtension)) {
+        /* Radeon decodes DEFAULT_OFFSET as DEFAULT_PITCH_OFFSET;
+         * pitch is in bytes and scissor bounds are exclusive. */
+        QatiWriteRegister(DeviceExtension, QATI_REG_DEFAULT_OFFSET,
+                          stride << 16);
+        QatiWriteRegister(DeviceExtension,
+                          QATI_REG_DEFAULT_SC_BOTTOM_RIGHT,
+                          (height << 16) | width);
+    } else {
+        QatiWriteRegister(DeviceExtension, QATI_REG_DEFAULT_OFFSET, 0);
+        QatiWriteRegister(DeviceExtension, QATI_REG_DEFAULT_PITCH,
+                          width / 8);
+        QatiWriteRegister(DeviceExtension,
+                          QATI_REG_DEFAULT_SC_BOTTOM_RIGHT,
+                          ((height - 1) << 16) | (width - 1));
+    }
 
     DeviceExtension->CurrentMode = modeIndex;
     DeviceExtension->CurrentWidth = width;
     DeviceExtension->CurrentHeight = height;
     DeviceExtension->CurrentStride = stride;
     DeviceExtension->CursorOffset =
-        (DeviceExtension->VramLength - QATI_CURSOR_BYTES) & ~15UL;
+        (DeviceExtension->VramLength - QATI_CURSOR_RESERVE_BYTES) & ~15UL;
+    DeviceExtension->CursorFormat = 0;
+    DeviceExtension->CursorStride = 0;
     DeviceExtension->CursorShapeValid = FALSE;
 
     if (!(RequestedMode & VIDEO_MODE_NO_ZERO_MEMORY)) {
@@ -679,7 +772,9 @@ QatiAccelerate(
 
     master = QATI_GMC_DST_32BPP |
              QATI_GMC_SRC_DSTCOLOR |
-             QATI_GMC_DP_SRC_RECT;
+             QATI_GMC_DP_SRC_RECT |
+             QATI_GMC_CLR_CMP_DISABLE |
+             QATI_GMC_WRITE_MASK_SET;
     direction = QATI_DP_X_LEFT_TO_RIGHT | QATI_DP_Y_TOP_TO_BOTTOM;
     srcX = Command->SrcX;
     srcY = Command->SrcY;
@@ -739,29 +834,49 @@ QatiSetCursorShape(
     )
 {
     ULONG crtc;
+    ULONG cursorBytes;
+    ULONG cursorMode;
+    ULONG cursorStride;
 
     if (Shape->Width == 0 || Shape->Width > QATI_CURSOR_WIDTH ||
         Shape->Height == 0 || Shape->Height > QATI_CURSOR_HEIGHT ||
         DeviceExtension->CursorOffset >
-            DeviceExtension->VramLength - QATI_CURSOR_BYTES) {
+            DeviceExtension->VramLength - QATI_CURSOR_RESERVE_BYTES) {
         return ERROR_INVALID_PARAMETER;
     }
 
+    if (Shape->Format == QATI_CURSOR_FORMAT_MONO) {
+        cursorBytes = QATI_MONO_CURSOR_BYTES;
+        cursorStride = QATI_MONO_CURSOR_BYTES_PER_ROW;
+        cursorMode = QATI_R100_CRTC_CUR_MODE_MONO;
+    } else if (Shape->Format == QATI_CURSOR_FORMAT_ARGB &&
+               (DeviceExtension->Capabilities & QATI_CAP_ARGB_CURSOR)) {
+        cursorBytes = QATI_ARGB_CURSOR_BYTES;
+        cursorStride = QATI_ARGB_CURSOR_BYTES_PER_ROW;
+        cursorMode = QATI_R100_CRTC_CUR_MODE_ARGB;
+    } else {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    crtc = QatiReadRegister(DeviceExtension, QATI_REG_CRTC_GEN_CNTL);
+    crtc &= ~(QATI_CRTC_CUR_EN | QATI_R100_CRTC_CUR_MODE_MASK);
+    crtc |= cursorMode;
+    QatiWriteRegister(DeviceExtension, QATI_REG_CRTC_GEN_CNTL, crtc);
     QatiWriteRegister(DeviceExtension, QATI_REG_CUR_OFFSET,
                       DeviceExtension->CursorOffset | 0x80000000);
     VideoPortMoveMemory(
         DeviceExtension->FrameBuffer + DeviceExtension->CursorOffset,
         Shape->Bits,
-        QATI_CURSOR_BYTES);
-    QatiWriteRegister(DeviceExtension, QATI_REG_CUR_HORZ_VERT_OFF, 0);
+        cursorBytes);
+    QatiWriteRegister(DeviceExtension, QATI_REG_CUR_HORZ_VERT_OFF,
+                      0x80000000);
     QatiWriteRegister(DeviceExtension, QATI_REG_CUR_CLR0, 0x00000000);
     QatiWriteRegister(DeviceExtension, QATI_REG_CUR_CLR1, 0x00ffffff);
     QatiWriteRegister(DeviceExtension, QATI_REG_CUR_OFFSET,
                       DeviceExtension->CursorOffset);
 
-    crtc = QatiReadRegister(DeviceExtension, QATI_REG_CRTC_GEN_CNTL);
-    QatiWriteRegister(DeviceExtension, QATI_REG_CRTC_GEN_CNTL,
-                      crtc | QATI_CRTC_CUR_EN);
+    DeviceExtension->CursorFormat = Shape->Format;
+    DeviceExtension->CursorStride = cursorStride;
     DeviceExtension->CursorShapeValid = TRUE;
     DeviceExtension->Stats.CursorShapes++;
     return NO_ERROR;
@@ -774,6 +889,9 @@ QatiMoveCursor(
     )
 {
     ULONG crtc;
+    ULONG cursorOffset;
+    ULONG xOffset;
+    ULONG yOffset;
     LONG x;
     LONG y;
 
@@ -798,17 +916,28 @@ QatiMoveCursor(
         return NO_ERROR;
     }
 
+    xOffset = 0;
+    yOffset = 0;
     if (x < 0) {
+        xOffset = (ULONG)-x;
         x = 0;
     }
     if (y < 0) {
+        yOffset = (ULONG)-y;
         y = 0;
     }
-    QatiWriteRegister(DeviceExtension, QATI_REG_CUR_HORZ_VERT_OFF, 0);
+
+    cursorOffset = DeviceExtension->CursorOffset +
+                   yOffset * DeviceExtension->CursorStride;
+    /* CUR_LOCK groups the cursor register writes into one update. */
     QatiWriteRegister(DeviceExtension, QATI_REG_CUR_OFFSET,
-                      DeviceExtension->CursorOffset);
+                      cursorOffset | 0x80000000);
+    QatiWriteRegister(DeviceExtension, QATI_REG_CUR_HORZ_VERT_OFF,
+                      0x80000000 | (xOffset << 16) | yOffset);
     QatiWriteRegister(DeviceExtension, QATI_REG_CUR_HORZ_VERT_POSN,
-                      ((ULONG)x << 16) | (ULONG)y);
+                      0x80000000 | ((ULONG)x << 16) | (ULONG)y);
+    QatiWriteRegister(DeviceExtension, QATI_REG_CUR_OFFSET,
+                      cursorOffset);
     QatiWriteRegister(DeviceExtension, QATI_REG_CRTC_GEN_CNTL,
                       crtc | QATI_CRTC_CUR_EN);
     DeviceExtension->Stats.CursorMoves++;
@@ -826,6 +955,8 @@ QatiFindAdapter(
 {
     PQATI_DEVICE_EXTENSION deviceExtension;
     VIDEO_ACCESS_RANGE accessRanges[QATI_MAX_ACCESS_RANGES];
+    ULONG pciIdentity;
+    ULONG bytesRead;
     ULONG vendorId;
     ULONG deviceId;
     ULONG slot;
@@ -846,12 +977,34 @@ QatiFindAdapter(
 
     deviceExtension = (PQATI_DEVICE_EXTENSION)HwDeviceExtension;
     VideoPortZeroMemory(deviceExtension, sizeof(*deviceExtension));
-    VideoPortZeroMemory(accessRanges, sizeof(accessRanges));
-    vendorId = QATI_VENDOR_ID;
-    deviceId = QATI_DEVICE_ID_RAGE128_PF;
-    slot = 0;
     *Again = 0;
 
+    /* NT 5 PnP may return translated resources without filtering PCI IDs. */
+    deviceId = 0;
+    for (slot = 0; slot < 256; slot++) {
+        pciIdentity = 0xffffffffUL;
+        bytesRead = VideoPortGetBusData(
+            HwDeviceExtension,
+            PCIConfiguration,
+            slot,
+            &pciIdentity,
+            0,
+            sizeof(pciIdentity));
+        vendorId = pciIdentity & 0xffffUL;
+        deviceId = (pciIdentity >> 16) & 0xffffUL;
+        if (bytesRead == sizeof(pciIdentity) &&
+            vendorId == QATI_VENDOR_ID &&
+            QatiDeviceIdSupported(deviceId)) {
+            break;
+        }
+    }
+    if (slot == 256) {
+        VideoPortDebugPrint(0, "QATI: supported PCI identity not found\n");
+        return ERROR_DEV_NOT_EXIST;
+    }
+
+    VideoPortZeroMemory(accessRanges, sizeof(accessRanges));
+    vendorId = QATI_VENDOR_ID;
     status = VideoPortGetAccessRanges(
         HwDeviceExtension,
         0,
@@ -868,6 +1021,13 @@ QatiFindAdapter(
             status);
         return status;
     }
+    deviceExtension->DeviceId = deviceId;
+    deviceExtension->Capabilities = QatiCapabilitiesForDevice(deviceId);
+    VideoPortDebugPrint(
+        0,
+        "QATI: PCI 1002:%04lx capabilities=%08lx\n",
+        deviceExtension->DeviceId,
+        deviceExtension->Capabilities);
 
     for (i = 0; i < QATI_MAX_ACCESS_RANGES; i++) {
         VideoPortDebugPrint(
@@ -965,6 +1125,8 @@ QatiFindAdapter(
         deviceExtension->Modes[0].Height;
     deviceExtension->Stats.PreferredFrequency =
         deviceExtension->Modes[0].Frequency;
+    deviceExtension->Stats.DeviceId = deviceExtension->DeviceId;
+    deviceExtension->Stats.Capabilities = deviceExtension->Capabilities;
     VideoPortDebugPrint(
         0,
         "QATI: HwFindAdapter succeeded: vram=%lu modes=%lu "
@@ -1124,6 +1286,7 @@ QatiStartIO(
             PVOID virtualAddress;
             ULONG viewOffset;
             ULONG viewSize;
+            ULONG usableVideoRam;
             ULONG inIoSpace;
 
             shareMemory =
@@ -1133,10 +1296,13 @@ QatiStartIO(
                     RequestPacket->OutputBuffer;
             viewOffset = shareMemory->ViewOffset;
             viewSize = shareMemory->ViewSize;
+            usableVideoRam =
+                deviceExtension->VramLength > QATI_CURSOR_RESERVE_BYTES ?
+                deviceExtension->VramLength - QATI_CURSOR_RESERVE_BYTES : 0;
             virtualAddress = shareMemory->ProcessHandle;
             if (viewSize == 0 ||
-                viewOffset >= deviceExtension->VramLength ||
-                viewSize > deviceExtension->VramLength - viewOffset) {
+                viewOffset >= usableVideoRam ||
+                viewSize > usableVideoRam - viewOffset) {
                 status = ERROR_INVALID_PARAMETER;
                 break;
             }

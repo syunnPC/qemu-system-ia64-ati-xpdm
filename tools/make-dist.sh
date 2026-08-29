@@ -4,7 +4,7 @@
 
 set -eu
 
-version=1.1.0.0
+version=2.0.0.2
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 archive="$project_dir/qati-xpdm-${version}-ia64.zip"

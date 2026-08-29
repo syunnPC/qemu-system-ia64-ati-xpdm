@@ -14,7 +14,7 @@
 #include "qati.h"
 
 #define QATI_ALLOC_TAG             'ITAQ'
-#define QATI_DRIVER_NAME           L"QEMU ATI Rage128"
+#define QATI_DRIVER_NAME           L"QEMU ATI VGA"
 #define QATI_DEFAULT_DPI           96
 #define QATI_SOLID_COLOR_INVALID   0xffffffff
 #define QATI_CLIP_BATCH            32
@@ -43,6 +43,8 @@ typedef struct _QATI_PDEV {
     ULONG Height;
     LONG Stride;
     ULONG BitsPerPixel;
+    ULONG DeviceId;
+    ULONG Capabilities;
     ULONG CachedMaster;
     ULONG CachedDirection;
     ULONG CachedColor;
@@ -112,6 +114,9 @@ static VOID QatiMovePointerInternal(
     LONG X,
     LONG Y,
     BOOL Show);
+static BOOL QatiQueryMiniportStats(
+    HANDLE DriverHandle,
+    PQATI_STATS Stats);
 static DWORD APIENTRY QatiDirectDrawBlt(
     PDD_BLTDATA Data);
 static DWORD APIENTRY QatiDirectDrawGetBltStatus(
@@ -164,6 +169,30 @@ QatiSetDiagnostic(
     )
 {
     QatiSetDiagnosticHandle(Pdev->DriverHandle, Stage);
+}
+
+static BOOL
+QatiQueryMiniportStats(
+    HANDLE DriverHandle,
+    PQATI_STATS Stats
+    )
+{
+    DWORD returnedLength;
+    DWORD status;
+
+    RtlZeroMemory(Stats, sizeof(*Stats));
+    returnedLength = 0;
+    status = EngDeviceIoControl(
+        DriverHandle,
+        IOCTL_QATI_QUERY_STATS,
+        NULL,
+        0,
+        Stats,
+        sizeof(*Stats),
+        &returnedLength);
+    return status == NO_ERROR &&
+           returnedLength >= sizeof(*Stats) &&
+           Stats->Version == QATI_STATS_VERSION;
 }
 
 BOOL
@@ -340,6 +369,7 @@ QatiInitializePdev(
     ULONG requestedBits;
     ULONG requestedFrequency;
     ULONG dpi;
+    QATI_STATS hardwareStats;
 
     QatiSetDiagnostic(Pdev, 0xd1000210);
     if (QatiGetAvailableModes(
@@ -386,6 +416,13 @@ QatiInitializePdev(
     Pdev->Stride = (LONG)selectedMode->ScreenStride;
     Pdev->BitsPerPixel =
         selectedMode->NumberOfPlanes * selectedMode->BitsPerPlane;
+    if (QatiQueryMiniportStats(Pdev->DriverHandle, &hardwareStats)) {
+        Pdev->DeviceId = hardwareStats.DeviceId;
+        Pdev->Capabilities = hardwareStats.Capabilities;
+    } else {
+        Pdev->DeviceId = QATI_DEVICE_ID_RAGE128_PF;
+        Pdev->Capabilities = 0;
+    }
 
     RtlZeroMemory(GdiInfo, sizeof(*GdiInfo));
     GdiInfo->ulVersion = GDI_DRIVER_VERSION;
@@ -812,7 +849,9 @@ QatiSubmitAccelerationLocked(
     master =
         QATI_GMC_DST_32BPP |
         QATI_GMC_SRC_DSTCOLOR |
-        QATI_GMC_DP_SRC_RECT;
+        QATI_GMC_DP_SRC_RECT |
+        QATI_GMC_CLR_CMP_DISABLE |
+        QATI_GMC_WRITE_MASK_SET;
     direction =
         QATI_DP_X_LEFT_TO_RIGHT |
         QATI_DP_Y_TOP_TO_BOTTOM;
@@ -1028,11 +1067,29 @@ QatiUsableVideoRam(
     PQATI_PDEV Pdev
     )
 {
-    if (Pdev->VideoRamLength <= QATI_CURSOR_BYTES) {
+    if (Pdev->VideoRamLength <= QATI_CURSOR_RESERVE_BYTES) {
         return 0;
     }
-    return (Pdev->VideoRamLength - QATI_CURSOR_BYTES) &
+    return (Pdev->VideoRamLength - QATI_CURSOR_RESERVE_BYTES) &
         ~(QATI_VRAM_SHARE_ALIGNMENT - 1);
+}
+
+static BOOL
+QatiUsesRadeonPitch(
+    PQATI_PDEV Pdev
+    )
+{
+    return (Pdev->Capabilities & QATI_CAP_RADEON_2D) != 0;
+}
+
+static ULONG
+QatiEncode2dPitch(
+    PQATI_PDEV Pdev,
+    ULONG Pitch
+    )
+{
+    return QatiUsesRadeonPitch(Pdev) ?
+        Pitch : Pitch / QATI_BITS_PER_PIXEL;
 }
 
 static BOOL
@@ -1062,12 +1119,13 @@ QatiGetDirectDrawSurface(
     global = Surface->lpGbl;
     if ((ULONG_PTR)global->fpVidMem > 0xffffffffUL ||
         global->lPitch <= 0 ||
-        (ULONG)global->lPitch % QATI_VRAM_ALIGNMENT != 0 ||
-        (ULONG)global->lPitch / QATI_BITS_PER_PIXEL > 0x3fff ||
+        (ULONG)global->lPitch %
+            (QatiUsesRadeonPitch(Pdev) ? 64 : QATI_VRAM_ALIGNMENT) != 0 ||
+        QatiEncode2dPitch(Pdev, (ULONG)global->lPitch) > 0x3fff ||
         global->wWidth == 0 || global->wHeight == 0 ||
         Rectangle->right > (LONG)global->wWidth ||
         Rectangle->bottom > (LONG)global->wHeight ||
-        Rectangle->right > 0x3fff || Rectangle->bottom > 0x3fff ||
+        Rectangle->right > 0x2000 || Rectangle->bottom > 0x2000 ||
         ((global->ddpfSurface.dwFlags & DDPF_RGB) &&
          global->ddpfSurface.dwRGBBitCount != 0 &&
          global->ddpfSurface.dwRGBBitCount != QATI_BITS_PER_PIXEL)) {
@@ -1088,7 +1146,8 @@ QatiGetDirectDrawSurface(
     rowOffset = (ULONG)(Rectangle->bottom - 1) * pitch;
     rowBytes = (ULONG)Rectangle->right *
         (QATI_BITS_PER_PIXEL / 8);
-    if (rowOffset > usableVideoRam - offset ||
+    if (rowBytes > pitch ||
+        rowOffset > usableVideoRam - offset ||
         rowBytes > usableVideoRam - offset - rowOffset) {
         return FALSE;
     }
@@ -1096,6 +1155,63 @@ QatiGetDirectDrawSurface(
     *Offset = offset;
     *Pitch = pitch;
     return TRUE;
+}
+
+static ULONGLONG
+QatiDirectDrawRectangleStart(
+    ULONG Offset,
+    ULONG Pitch,
+    const RECTL *Rectangle
+    )
+{
+    return (ULONGLONG)Offset +
+        (ULONGLONG)(ULONG)Rectangle->top * Pitch +
+        (ULONG)Rectangle->left * (QATI_BITS_PER_PIXEL / 8);
+}
+
+static ULONGLONG
+QatiDirectDrawRectangleEnd(
+    ULONG Offset,
+    ULONG Pitch,
+    const RECTL *Rectangle
+    )
+{
+    return (ULONGLONG)Offset +
+        (ULONGLONG)(ULONG)(Rectangle->bottom - 1) * Pitch +
+        (ULONG)Rectangle->right * (QATI_BITS_PER_PIXEL / 8);
+}
+
+static BOOL
+QatiDirectDrawCopyCanTile(
+    ULONG DestinationOffset,
+    ULONG DestinationPitch,
+    const RECTL *Destination,
+    ULONG SourceOffset,
+    ULONG SourcePitch,
+    const RECTL *Source
+    )
+{
+    ULONGLONG destinationStart;
+    ULONGLONG destinationEnd;
+    ULONGLONG sourceStart;
+    ULONGLONG sourceEnd;
+
+    destinationStart = QatiDirectDrawRectangleStart(
+        DestinationOffset, DestinationPitch, Destination);
+    destinationEnd = QatiDirectDrawRectangleEnd(
+        DestinationOffset, DestinationPitch, Destination);
+    sourceStart = QatiDirectDrawRectangleStart(
+        SourceOffset, SourcePitch, Source);
+    sourceEnd = QatiDirectDrawRectangleEnd(
+        SourceOffset, SourcePitch, Source);
+
+    if (destinationEnd <= sourceStart || sourceEnd <= destinationStart) {
+        return TRUE;
+    }
+
+    /* Overlapping surfaces can be tiled only when their layouts match. */
+    return DestinationOffset == SourceOffset &&
+        DestinationPitch == SourcePitch;
 }
 
 static VOID
@@ -1119,12 +1235,21 @@ QatiSubmitDirectDrawLocked(
     LONG dstY;
     ULONG width;
     ULONG height;
+    ULONG maxRows;
+    ULONG remaining;
+    ULONG tileHeight;
+    ULONG tileOffset;
+    ULONG scissorBottomRight;
+    BOOL bottomUp;
+    BOOL rightToLeft;
 
     master =
         QATI_GMC_DST_32BPP |
         QATI_GMC_DST_PITCH_OFFSET_CNTL |
         QATI_GMC_SRC_DSTCOLOR |
-        QATI_GMC_DP_SRC_RECT;
+        QATI_GMC_DP_SRC_RECT |
+        QATI_GMC_CLR_CMP_DISABLE |
+        QATI_GMC_WRITE_MASK_SET;
     direction =
         QATI_DP_X_LEFT_TO_RIGHT |
         QATI_DP_Y_TOP_TO_BOTTOM;
@@ -1132,8 +1257,13 @@ QatiSubmitDirectDrawLocked(
     dstY = Destination->top;
     width = (ULONG)(Destination->right - Destination->left);
     height = (ULONG)(Destination->bottom - Destination->top);
+    maxRows = QATI_MAX_COMMAND_PIXELS / width;
     srcX = 0;
     srcY = 0;
+    bottomUp = FALSE;
+    rightToLeft = FALSE;
+    scissorBottomRight =
+        QatiUsesRadeonPitch(Pdev) ? 0x20002000UL : 0x1fff1fffUL;
 
     if (Operation == QATI_ACCEL_FILL) {
         master |=
@@ -1151,21 +1281,30 @@ QatiSubmitDirectDrawLocked(
             QATI_GMC_ROP3_SRCCOPY;
         srcX = Source->left;
         srcY = Source->top;
-        if (DestinationOffset == SourceOffset) {
+        if (DestinationOffset == SourceOffset &&
+            DestinationPitch == SourcePitch) {
             if (dstX > srcX) {
                 direction &= ~QATI_DP_X_LEFT_TO_RIGHT;
-                srcX += (LONG)width - 1;
-                dstX += (LONG)width - 1;
+                rightToLeft = TRUE;
             }
             if (dstY > srcY) {
                 direction &= ~QATI_DP_Y_TOP_TO_BOTTOM;
-                srcY += (LONG)height - 1;
-                dstY += (LONG)height - 1;
+                bottomUp = TRUE;
             }
         }
         Pdev->DirectStats.CopyCommands++;
     }
 
+    /* Use the full 2D scissor range for DirectDraw surfaces. */
+    QatiWriteMmio(
+        Pdev,
+        QATI_REG_DEFAULT_SC_BOTTOM_RIGHT,
+        scissorBottomRight);
+    QatiWriteMmio(Pdev, QATI_REG_SC_TOP_LEFT, 0);
+    QatiWriteMmio(
+        Pdev, QATI_REG_SC_BOTTOM_RIGHT, scissorBottomRight);
+    QatiWriteMmio(
+        Pdev, QATI_REG_SRC_SC_BOTTOM_RIGHT, scissorBottomRight);
     if (!Pdev->AccelStateValid || Pdev->CachedMaster != master) {
         QatiWriteMmio(
             Pdev, QATI_REG_DP_GUI_MASTER_CNTL, master);
@@ -1175,13 +1314,13 @@ QatiSubmitDirectDrawLocked(
     QatiWriteMmio(
         Pdev,
         QATI_REG_DST_PITCH,
-        DestinationPitch / QATI_BITS_PER_PIXEL);
+        QatiEncode2dPitch(Pdev, DestinationPitch));
     if (Operation == QATI_ACCEL_COPY) {
         QatiWriteMmio(Pdev, QATI_REG_SRC_OFFSET, SourceOffset);
         QatiWriteMmio(
             Pdev,
             QATI_REG_SRC_PITCH,
-            SourcePitch / QATI_BITS_PER_PIXEL);
+            QatiEncode2dPitch(Pdev, SourcePitch));
     }
     if (!Pdev->AccelStateValid ||
         Pdev->CachedDirection != direction) {
@@ -1190,21 +1329,47 @@ QatiSubmitDirectDrawLocked(
     }
     Pdev->AccelStateValid = TRUE;
 
-    if (Operation == QATI_ACCEL_COPY) {
+    remaining = height;
+    tileOffset = 0;
+    while (remaining != 0) {
+        tileHeight = remaining < maxRows ? remaining : maxRows;
+        if (bottomUp) {
+            tileOffset = remaining - tileHeight;
+        }
+
+        dstX = Destination->left;
+        dstY = Destination->top + (LONG)tileOffset;
+        if (Operation == QATI_ACCEL_COPY) {
+            srcX = Source->left;
+            srcY = Source->top + (LONG)tileOffset;
+            if (rightToLeft) {
+                srcX += (LONG)width - 1;
+                dstX += (LONG)width - 1;
+            }
+            if (bottomUp) {
+                srcY += (LONG)tileHeight - 1;
+                dstY += (LONG)tileHeight - 1;
+            }
+            QatiWriteMmio(
+                Pdev,
+                QATI_REG_SRC_Y_X,
+                ((ULONG)srcY << 16) | (ULONG)srcX);
+        }
         QatiWriteMmio(
             Pdev,
-            QATI_REG_SRC_Y_X,
-            ((ULONG)srcY << 16) | (ULONG)srcX);
+            QATI_REG_DST_Y_X,
+            ((ULONG)dstY << 16) | (ULONG)dstX);
+        MemoryBarrier();
+        QatiWriteMmio(
+            Pdev,
+            QATI_REG_DST_HEIGHT_WIDTH,
+            (tileHeight << 16) | width);
+
+        remaining -= tileHeight;
+        if (!bottomUp) {
+            tileOffset += tileHeight;
+        }
     }
-    QatiWriteMmio(
-        Pdev,
-        QATI_REG_DST_Y_X,
-        ((ULONG)dstY << 16) | (ULONG)dstX);
-    MemoryBarrier();
-    QatiWriteMmio(
-        Pdev,
-        QATI_REG_DST_HEIGHT_WIDTH,
-        (height << 16) | width);
 }
 
 static VOID
@@ -1293,7 +1458,8 @@ DrvGetDirectDrawInfo(
     HalInfo->ddCaps.dwCaps = DDCAPS_BLT | DDCAPS_BLTCOLORFILL;
     HalInfo->ddCaps.dwVidMemTotal = heapEnd;
     HalInfo->ddCaps.dwVidMemFree = heapLength;
-    HalInfo->ddCaps.dwAlignStrideAlign = QATI_VRAM_ALIGNMENT;
+    HalInfo->ddCaps.dwAlignStrideAlign =
+        QatiUsesRadeonPitch(pdev) ? 64 : QATI_VRAM_ALIGNMENT;
     HalInfo->ddCaps.dwRops[0xcc >> 5] |= 1UL << (0xcc & 31);
     HalInfo->ddCaps.dwRops[0xf0 >> 5] |= 1UL << (0xf0 & 31);
     HalInfo->ddCaps.ddsCaps.dwCaps =
@@ -1516,6 +1682,16 @@ QatiDirectDrawBlt(
             return DDHAL_DRIVER_NOTHANDLED;
         }
         operation = QATI_ACCEL_COPY;
+        if (!QatiDirectDrawCopyCanTile(
+                destinationOffset,
+                destinationPitch,
+                &Data->rDest,
+                sourceOffset,
+                sourcePitch,
+                &Data->rSrc)) {
+            pdev->DirectStats.SoftwareFallbacks++;
+            return DDHAL_DRIVER_NOTHANDLED;
+        }
     }
 
     EngAcquireSemaphore(pdev->AccelSemaphore);
@@ -1551,7 +1727,7 @@ QatiDirectDrawGetBltStatus(
         return DDHAL_DRIVER_HANDLED;
     }
 
-    /* QEMU's Rage128 2D engine completes register-triggered blits inline. */
+    /* QEMU completes register-triggered ATI 2D blits inline. */
     QatiSynchronizeDevice(pdev);
     Data->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -1751,6 +1927,7 @@ DrvSetPointerShape(
     PQATI_CURSOR_SHAPE shape;
     PUCHAR sourceAnd;
     PUCHAR sourceXor;
+    PUCHAR sourceColor;
     PUCHAR destinationAnd;
     PUCHAR destinationXor;
     ULONG width;
@@ -1765,22 +1942,37 @@ DrvSetPointerShape(
 
     UNREFERENCED_PARAMETER(Translation);
 
-    if (Surface == NULL || Surface->dhpdev == (DHPDEV)0 ||
-        MaskSurface == NULL || ColorSurface != NULL ||
-        MaskSurface->iBitmapFormat != BMF_1BPP ||
-        (Flags & SPS_ALPHA)) {
-        return SPS_DECLINE;
-    }
-
-    width = (ULONG)MaskSurface->sizlBitmap.cx;
-    height = (ULONG)MaskSurface->sizlBitmap.cy / 2;
-    if (width == 0 || width > QATI_CURSOR_WIDTH ||
-        height == 0 || height > QATI_CURSOR_HEIGHT ||
-        MaskSurface->sizlBitmap.cy != (LONG)(height * 2)) {
+    if (Surface == NULL || Surface->dhpdev == (DHPDEV)0) {
         return SPS_DECLINE;
     }
 
     pdev = (PQATI_PDEV)Surface->dhpdev;
+    if (Flags & SPS_ALPHA) {
+        if (!(pdev->Capabilities & QATI_CAP_ARGB_CURSOR) ||
+            ColorSurface == NULL ||
+            ColorSurface->pvScan0 == NULL ||
+            ColorSurface->iBitmapFormat != BMF_32BPP) {
+            return SPS_DECLINE;
+        }
+        width = (ULONG)ColorSurface->sizlBitmap.cx;
+        height = (ULONG)ColorSurface->sizlBitmap.cy;
+    } else {
+        if (MaskSurface == NULL || MaskSurface->pvScan0 == NULL ||
+            ColorSurface != NULL ||
+            MaskSurface->iBitmapFormat != BMF_1BPP) {
+            return SPS_DECLINE;
+        }
+        width = (ULONG)MaskSurface->sizlBitmap.cx;
+        height = (ULONG)MaskSurface->sizlBitmap.cy / 2;
+        if (MaskSurface->sizlBitmap.cy != (LONG)(height * 2)) {
+            return SPS_DECLINE;
+        }
+    }
+    if (width == 0 || width > QATI_CURSOR_WIDTH ||
+        height == 0 || height > QATI_CURSOR_HEIGHT) {
+        return SPS_DECLINE;
+    }
+
     shape = (PQATI_CURSOR_SHAPE)EngAllocMem(
         FL_ZERO_MEMORY,
         sizeof(*shape),
@@ -1791,31 +1983,44 @@ DrvSetPointerShape(
     shape->Width = width;
     shape->Height = height;
 
-    for (row = 0; row < QATI_CURSOR_HEIGHT; row++) {
-        destinationAnd =
-            &shape->Bits[row * QATI_CURSOR_BYTES_PER_ROW];
-        for (byte = 0; byte < QATI_CURSOR_WIDTH / 8; byte++) {
-            destinationAnd[byte] = 0xff;
+    if (Flags & SPS_ALPHA) {
+        shape->Format = QATI_CURSOR_FORMAT_ARGB;
+        for (row = 0; row < height; row++) {
+            sourceColor = (PUCHAR)ColorSurface->pvScan0 +
+                (LONG)row * ColorSurface->lDelta;
+            RtlCopyMemory(
+                &shape->Bits[row * QATI_ARGB_CURSOR_BYTES_PER_ROW],
+                sourceColor,
+                width * sizeof(ULONG));
         }
-    }
+    } else {
+        shape->Format = QATI_CURSOR_FORMAT_MONO;
+        for (row = 0; row < QATI_CURSOR_HEIGHT; row++) {
+            destinationAnd = &shape->Bits[
+                row * QATI_MONO_CURSOR_BYTES_PER_ROW];
+            for (byte = 0; byte < QATI_CURSOR_WIDTH / 8; byte++) {
+                destinationAnd[byte] = 0xff;
+            }
+        }
 
-    bytesPerSourceRow = (width + 7) / 8;
-    validBits = width & 7;
-    validMask = validBits == 0 ?
-        0xff : (UCHAR)(0xff << (8 - validBits));
-    for (row = 0; row < height; row++) {
-        sourceAnd = (PUCHAR)MaskSurface->pvScan0 +
-            (LONG)row * MaskSurface->lDelta;
-        sourceXor = (PUCHAR)MaskSurface->pvScan0 +
-            (LONG)(row + height) * MaskSurface->lDelta;
-        destinationAnd =
-            &shape->Bits[row * QATI_CURSOR_BYTES_PER_ROW];
-        destinationXor = destinationAnd + (QATI_CURSOR_WIDTH / 8);
-        RtlCopyMemory(destinationAnd, sourceAnd, bytesPerSourceRow);
-        RtlCopyMemory(destinationXor, sourceXor, bytesPerSourceRow);
-        destinationAnd[bytesPerSourceRow - 1] |=
-            (UCHAR)~validMask;
-        destinationXor[bytesPerSourceRow - 1] &= validMask;
+        bytesPerSourceRow = (width + 7) / 8;
+        validBits = width & 7;
+        validMask = validBits == 0 ?
+            0xff : (UCHAR)(0xff << (8 - validBits));
+        for (row = 0; row < height; row++) {
+            sourceAnd = (PUCHAR)MaskSurface->pvScan0 +
+                (LONG)row * MaskSurface->lDelta;
+            sourceXor = (PUCHAR)MaskSurface->pvScan0 +
+                (LONG)(row + height) * MaskSurface->lDelta;
+            destinationAnd = &shape->Bits[
+                row * QATI_MONO_CURSOR_BYTES_PER_ROW];
+            destinationXor = destinationAnd + (QATI_CURSOR_WIDTH / 8);
+            RtlCopyMemory(destinationAnd, sourceAnd, bytesPerSourceRow);
+            RtlCopyMemory(destinationXor, sourceXor, bytesPerSourceRow);
+            destinationAnd[bytesPerSourceRow - 1] |=
+                (UCHAR)~validMask;
+            destinationXor[bytesPerSourceRow - 1] &= validMask;
+        }
     }
 
     returnedLength = 0;

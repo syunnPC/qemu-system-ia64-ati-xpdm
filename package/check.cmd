@@ -15,6 +15,6 @@ set test_status=%errorlevel%
 type "%test_output%"
 if not "%test_status%"=="0" exit /b %test_status%
 
-echo QEMU ATI Rage128 XPDM service and accelerated drawing tests passed.
+echo QEMU ATI XPDM checks passed.
 echo Results saved to %test_output%
 exit /b 0

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 syunnPC
 # SPDX-License-Identifier: GPL-2.0-only
 
-"""Verify the Rage128 DDC path against an IA-64 QEMU build."""
+"""Test ATI DDC paths in an IA-64 QEMU build."""
 
 import argparse
 import os
@@ -12,15 +12,32 @@ import tempfile
 import time
 
 
-MMIO_BASE = 0xC8000000
-GPIO_MONID = MMIO_BASE + 0x0068
-CNFG_MEMSIZE = MMIO_BASE + 0x00F8
-DDC_DATA_OUT = 0x00000002
-DDC_CLOCK_OUT = 0x00000004
-DDC_DATA_IN = 0x00000200
-DDC_DATA_ENABLE = 0x00020000
-DDC_CLOCK_ENABLE = 0x00040000
-DDC_MONID_ENABLE = 0x02000000
+MODELS = {
+    "rage128p": {
+        "mmio": 0xC8000000,
+        "gpio": 0x0068,
+        "data_out": 0x00000002,
+        "clock_out": 0x00000004,
+        "data_in": 0x00000200,
+        "enable": 0x02060000,
+    },
+    "rv100": {
+        "mmio": 0xD0000000,
+        "gpio": 0x0060,
+        "data_out": 0x00000001,
+        "clock_out": 0x00000002,
+        "data_in": 0x00000100,
+        "enable": 0x00030000,
+    },
+    "es1000": {
+        "mmio": 0xD0000000,
+        "gpio": 0x0060,
+        "data_out": 0x00000001,
+        "clock_out": 0x00000002,
+        "data_in": 0x00000100,
+        "enable": 0x00030000,
+    },
+}
 
 
 class QTest:
@@ -48,17 +65,19 @@ class QTest:
 
 
 class Ddc:
-    def __init__(self, qtest):
+    def __init__(self, qtest, model):
         self.qtest = qtest
+        self.layout = MODELS[model]
+        self.gpio = self.layout["mmio"] + self.layout["gpio"]
 
     def set_lines(self, clock_high, data_high):
-        value = DDC_MONID_ENABLE | DDC_DATA_ENABLE | DDC_CLOCK_ENABLE
+        value = self.layout["enable"]
         if clock_high:
-            value |= DDC_CLOCK_OUT
+            value |= self.layout["clock_out"]
         if data_high:
-            value |= DDC_DATA_OUT
-        self.qtest.writel(GPIO_MONID, value)
-        return self.qtest.readl(GPIO_MONID)
+            value |= self.layout["data_out"]
+        self.qtest.writel(self.gpio, value)
+        return self.qtest.readl(self.gpio)
 
     def start(self):
         self.set_lines(True, True)
@@ -79,7 +98,7 @@ class Ddc:
         self.set_lines(False, True)
         value = self.set_lines(True, True)
         self.set_lines(False, True)
-        return bool(value & DDC_DATA_IN)
+        return bool(value & self.layout["data_in"])
 
     def write_byte(self, value):
         for shift in range(7, -1, -1):
@@ -139,28 +158,21 @@ def connect_qtest(path):
             time.sleep(0.02)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--qemu", required=True)
-    parser.add_argument("--xres", type=int, default=1920)
-    parser.add_argument("--yres", type=int, default=1080)
-    parser.add_argument("--refresh-rate", type=int, default=60000,
-                        help="QEMU EDID refresh rate in millihertz")
-    parser.add_argument("--vgamem-mb", type=int, default=64,
-                        help="QEMU ATI video memory size in MiB")
-    arguments = parser.parse_args()
-
+def run_model(arguments, model):
     with tempfile.TemporaryDirectory(prefix="qati-qtest-") as temp_dir:
         socket_path = os.path.join(temp_dir, "qtest.sock")
         command = [
             arguments.qemu,
-            "-machine", "itanium2-vpc",
+            "-machine", "itanium2-vpc,nvram=none",
+            "-m", "256M",
+            "-accel", "qtest",
             "-vga", "ati",
             "-S",
             "-display", "none",
             "-monitor", "none",
             "-serial", "none",
             "-qtest", "unix:%s,server=on,wait=off" % socket_path,
+            "-global", "ati-vga.model=%s" % model,
             "-global", "ati-vga.xres=%d" % arguments.xres,
             "-global", "ati-vga.yres=%d" % arguments.yres,
             "-global", "ati-vga.refresh_rate=%d" % arguments.refresh_rate,
@@ -172,8 +184,9 @@ def main():
             connection = connect_qtest(socket_path)
             try:
                 qtest = QTest(connection)
-                edid = Ddc(qtest).read_edid()
-                video_memory_bytes = qtest.readl(CNFG_MEMSIZE)
+                edid = Ddc(qtest, model).read_edid()
+                video_memory_bytes = qtest.readl(
+                    MODELS[model]["mmio"] + 0x00F8)
             finally:
                 connection.close()
         finally:
@@ -181,28 +194,45 @@ def main():
             process.wait(timeout=10)
 
     if edid[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
-        raise RuntimeError("invalid EDID header: " + edid[:8].hex())
+        raise RuntimeError("%s: invalid EDID header: %s" %
+                           (model, edid[:8].hex()))
     if sum(edid) & 0xFF:
-        raise RuntimeError("invalid EDID checksum")
+        raise RuntimeError("%s: invalid EDID checksum" % model)
     width, height, frequency = preferred_timing(edid)
     expected_frequency = round(arguments.refresh_rate / 1000)
     if (width, height) != (arguments.xres, arguments.yres):
         raise RuntimeError(
-            "preferred mode is %dx%d, expected %dx%d" %
-            (width, height, arguments.xres, arguments.yres))
+            "%s: preferred mode is %dx%d, expected %dx%d" %
+            (model, width, height, arguments.xres, arguments.yres))
     if abs(frequency - expected_frequency) > 1:
         raise RuntimeError(
-            "preferred refresh is %d Hz, expected %d Hz" %
-            (frequency, expected_frequency))
+            "%s: preferred refresh is %d Hz, expected %d Hz" %
+            (model, frequency, expected_frequency))
     expected_video_memory_bytes = arguments.vgamem_mb * 1024 * 1024
     if video_memory_bytes != expected_video_memory_bytes:
         raise RuntimeError(
-            "video memory is %d bytes, expected %d bytes" %
-            (video_memory_bytes, expected_video_memory_bytes))
-    print("EDID preferred mode: %dx%d@%d Hz" %
-          (width, height, frequency))
-    print("EDID checksum: valid")
-    print("ATI video memory: %d MiB" % arguments.vgamem_mb)
+            "%s: video memory is %d bytes, expected %d bytes" %
+            (model, video_memory_bytes, expected_video_memory_bytes))
+    print("%s EDID: %dx%d@%d Hz, checksum valid, VRAM %d MiB" %
+          (model, width, height, frequency, arguments.vgamem_mb))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--qemu", required=True)
+    parser.add_argument("--model", choices=MODELS,
+                        help="test only the selected model")
+    parser.add_argument("--xres", type=int, default=1920)
+    parser.add_argument("--yres", type=int, default=1080)
+    parser.add_argument("--refresh-rate", type=int, default=60000,
+                        help="QEMU EDID refresh rate in millihertz")
+    parser.add_argument("--vgamem-mb", type=int, default=64,
+                        help="QEMU ATI video memory size in MiB")
+    arguments = parser.parse_args()
+
+    models = [arguments.model] if arguments.model else MODELS
+    for model in models:
+        run_model(arguments, model)
 
 
 if __name__ == "__main__":

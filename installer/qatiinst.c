@@ -5,8 +5,15 @@
 
 #include <windows.h>
 #include <newdev.h>
+#include <setupapi.h>
 #include <wincrypt.h>
 #include <stdio.h>
+
+static const char *g_QatiHardwareIds[] = {
+    "PCI\\VEN_1002&DEV_5046",
+    "PCI\\VEN_1002&DEV_5159",
+    "PCI\\VEN_1002&DEV_515E"
+};
 
 static void
 QatiPrintError(
@@ -63,7 +70,10 @@ QatiReadFile(
 
     size = GetFileSize(file, NULL);
     if (size == INVALID_FILE_SIZE || size == 0) {
-        QatiPrintError("GetFileSize", GetLastError());
+        DWORD error;
+
+        error = size == 0 ? ERROR_INVALID_DATA : GetLastError();
+        QatiPrintError("GetFileSize", error);
         CloseHandle(file);
         return 0;
     }
@@ -152,13 +162,15 @@ QatiInstallCertificate(
     return result ? 0 : 1;
 }
 
-static int
+static DWORD
 QatiInstallDriver(
     const char *InfName,
-    const char *HardwareId
+    const char *HardwareId,
+    BOOL ReportFailure
     )
 {
     char fullPath[MAX_PATH];
+    DWORD error;
     DWORD length;
     BOOL rebootRequired;
 
@@ -167,8 +179,14 @@ QatiInstallDriver(
                               fullPath,
                               NULL);
     if (length == 0 || length >= sizeof(fullPath)) {
-        QatiPrintError("GetFullPathName", GetLastError());
-        return 1;
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) {
+            error = ERROR_INVALID_NAME;
+        }
+        if (ReportFailure) {
+            QatiPrintError("GetFullPathName", error);
+        }
+        return error;
     }
 
     rebootRequired = FALSE;
@@ -179,13 +197,48 @@ QatiInstallDriver(
              fullPath,
              INSTALLFLAG_FORCE,
              &rebootRequired)) {
-        QatiPrintError("UpdateDriverForPlugAndPlayDevices", GetLastError());
-        return 1;
+        error = GetLastError();
+        if (ReportFailure) {
+            QatiPrintError("UpdateDriverForPlugAndPlayDevices", error);
+        }
+        return error;
     }
 
     printf("Driver installed; reboot_required=%u\n",
            rebootRequired ? 1U : 0U);
-    return 0;
+    return ERROR_SUCCESS;
+}
+
+static int
+QatiInstallAnyDriver(
+    const char *InfName
+    )
+{
+    DWORD error;
+    DWORD firstError;
+    ULONG index;
+
+    firstError = ERROR_SUCCESS;
+    for (index = 0;
+         index < sizeof(g_QatiHardwareIds) / sizeof(g_QatiHardwareIds[0]);
+         index++) {
+        error = QatiInstallDriver(
+            InfName,
+            g_QatiHardwareIds[index],
+            FALSE);
+        if (error == ERROR_SUCCESS) {
+            return 0;
+        }
+        if (error != ERROR_NO_SUCH_DEVINST &&
+            firstError == ERROR_SUCCESS) {
+            firstError = error;
+        }
+    }
+
+    error = firstError == ERROR_SUCCESS ?
+        ERROR_NO_SUCH_DEVINST : firstError;
+    QatiPrintError("Install ATI VGA driver", error);
+    return 1;
 }
 
 int __cdecl
@@ -201,12 +254,19 @@ main(
 
     if (ArgumentCount == 4 &&
         lstrcmpiA(Arguments[1], "install") == 0) {
-        return QatiInstallDriver(Arguments[2], Arguments[3]);
+        return QatiInstallDriver(
+            Arguments[2], Arguments[3], TRUE) == ERROR_SUCCESS ? 0 : 1;
+    }
+
+    if (ArgumentCount == 3 &&
+        lstrcmpiA(Arguments[1], "install-any") == 0) {
+        return QatiInstallAnyDriver(Arguments[2]);
     }
 
     fprintf(stderr,
             "Usage:\n"
             "  qatiinst cert certificate.cer\n"
-            "  qatiinst install driver.inf hardware-id\n");
+            "  qatiinst install driver.inf hardware-id\n"
+            "  qatiinst install-any driver.inf\n");
     return 64;
 }
